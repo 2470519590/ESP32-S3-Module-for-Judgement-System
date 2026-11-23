@@ -1,0 +1,294 @@
+#include "power_client.h"
+#include "power_config.h"
+#include "match_config.h"
+#include <string.h>
+
+power_client_state_t power_client;
+static uint32_t next_poll, state_due;
+static uint8_t poll_slot, robot_state, state_sequence, pending_state, state_pending;
+static uint8_t parameter_request[8];
+static uint32_t parameter_due;
+static uint32_t outputs_due, last_uptime;
+static uint8_t uptime_seen;
+static uint8_t boot_sync_supported, outputs_wire_mask, outputs_wire_value;
+static uint8_t outputs_retry_after_sync;
+static uint8_t boot_sync_seen;
+typedef struct { uint8_t id, channel, dirty; uint32_t value; } desired_parameter_t;
+static desired_parameter_t desired[6];
+static int8_t active_config;
+/* 周期查询没有sequence；只读请求按回复ID完成。一条查询最多补发一次，
+ * 不阻塞CAN任务，不改变原来的10Hz/1Hz周期，也不成为比赛业务前置条件。 */
+static const uint16_t query_ids[6]={0x300,0x310,0x330,0x332,0x334,0x336};
+static uint8_t query_waiting[6]; /* 0空闲，1首次发送，2已补发 */
+static uint32_t query_due[6];
+static void SendQuery(unsigned i,uint32_t now,uint8_t retry)
+{
+    uint8_t channel=0;
+    if (!BSP_Can_Send(query_ids[i],&channel,i==5 ? 1 : 0)) power_client.tx_failed++;
+    query_waiting[i]=retry ? 2 : 1;
+    query_due[i]=now+20U; /* 已测回复最大2.2ms；覆盖至少两个10ms任务周期 */
+    if(retry)power_client.query_retries++;
+}
+static void Resync(uint32_t now)
+{
+    for (unsigned i=0; i<6; ++i) desired[i].dirty=1;
+    power_client.config_pending_mask=0x3FU;
+    power_client.config_failed_mask=0;
+    if (active_config >= 0) power_client.parameter_pending=0;
+    active_config=-1;
+    power_client.robot_ack_valid=0;
+    if (!power_client.outputs_pending) PowerClient_RetryOutputs();
+    outputs_due=state_due=now;
+}
+static uint16_t le16(const uint8_t *d) { return (uint16_t)(d[0] | (uint16_t)d[1] << 8); }
+static uint32_t le32(const uint8_t *d) { return d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24; }
+void PowerClient_Init(void)
+{
+    memset(&power_client, 0, sizeof(power_client));
+    next_poll = state_due = 0;
+    poll_slot = robot_state = state_sequence = pending_state = state_pending = 0;
+    parameter_due = 0;
+    memset(parameter_request, 0, sizeof(parameter_request));
+    outputs_due = last_uptime = 0;
+    uptime_seen = 0; active_config=-1;
+    boot_sync_seen = boot_sync_supported = outputs_wire_mask = outputs_wire_value = 0;
+    outputs_retry_after_sync = 0;
+    memset(query_waiting,0,sizeof(query_waiting));
+    memset(query_due,0,sizeof(query_due));
+    desired[0]=(desired_parameter_t){2,0,1,REFEREE_CHASSIS_CURRENT_MA};
+    desired[1]=(desired_parameter_t){2,1,1,REFEREE_OTHER_CURRENT_MA};
+    desired[2]=(desired_parameter_t){6,0,1,REFEREE_CHASSIS_POWER_CONTROL};
+    desired[3]=(desired_parameter_t){6,1,1,REFEREE_OTHER_POWER_CONTROL};
+    desired[4]=(desired_parameter_t){7,0,1,REFEREE_INITIAL_POWER_MW};
+    desired[5]=(desired_parameter_t){8,0,1,REFEREE_EMERGENCY_MODE};
+    power_client.config_pending_mask=0x3FU;
+}
+void PowerClient_RetryOutputs(void)
+{
+    if (!power_client.outputs_mask) return;
+    power_client.outputs_sequence++;
+    power_client.outputs_pending = 1;
+    power_client.outputs_result = 0xFF;
+    outputs_wire_mask = outputs_wire_value = 0;
+    outputs_retry_after_sync = 0;
+    outputs_due = 0;
+}
+void PowerClient_RequestOutputs(uint8_t mask, uint8_t values)
+{
+    if (power_client.outputs_mask == mask && power_client.outputs_value == values) return;
+    power_client.outputs_mask = mask; power_client.outputs_value = values;
+    PowerClient_RetryOutputs();
+}
+void PowerClient_SetLimit(uint32_t milliwatts)
+{
+    (void)PowerClient_SetParameter(7,0,milliwatts);
+}
+static uint8_t StartParameter(uint8_t parameter, uint8_t channel, uint32_t value)
+{
+    if (power_client.parameter_pending) return 0;
+    parameter_request[0] = parameter; parameter_request[1] = channel;
+    for (unsigned i = 0; i < 4; i++) parameter_request[2 + i] = (uint8_t)(value >> (8 * i));
+    parameter_request[6] = ++power_client.parameter_sequence;
+    parameter_request[7] = 0;
+    power_client.parameter_pending = 1;
+    power_client.parameter_result = 0xFF;
+    parameter_due = 0;
+    return 1;
+}
+uint8_t PowerClient_SetParameter(uint8_t parameter, uint8_t channel, uint32_t value)
+{
+    /* 期望配置随时更新；旧事务完成后发新值，不被离线旧值卡住。 */
+    for (unsigned i=0; i<6; ++i) {
+        if (desired[i].id!=parameter || desired[i].channel!=channel) continue;
+        if (desired[i].value==value) return 1;
+        desired[i].value=value; desired[i].dirty=1;
+        power_client.config_pending_mask |= (uint8_t)(1U << i);
+        power_client.config_failed_mask &= (uint8_t)~(1U << i);
+        if (active_config==(int8_t)i) {
+            power_client.parameter_pending=0; active_config=-1;
+        }
+        return 1;
+    }
+    if (power_client.parameter_pending) return 0;
+    active_config=-1;
+    return StartParameter(parameter,channel,value);
+}
+void PowerClient_SetRobotState(uint8_t state) { robot_state = state; }
+void PowerClient_Resume(uint32_t now)
+{
+    next_poll = state_due = now;
+    memset(query_waiting,0,sizeof(query_waiting));
+    power_client.robot_ack_valid = 0;
+}
+uint8_t PowerClient_Online(uint32_t now)
+{
+    /* Status itself is polled at 1 Hz. Two missed periods mark it offline. */
+    return power_client.seen && (uint32_t)(now - power_client.last_rx_ms) < 2000U;
+}
+uint8_t PowerClient_OnFrame(const BSP_CanFrame_t *f, uint32_t now)
+{
+    if (f->dlc != 8) return 0;
+    switch (f->standard_id) {
+    case 0x301:
+        if (f->data[0] != 1 || f->data[2] != 3) return 0;
+        boot_sync_supported = f->data[1] >= 5U;
+        if (!uptime_seen) Resync(now);
+        else if ((int32_t)(le32(f->data + 4) - last_uptime) < 0) {
+            power_client.reboot_count++;
+            boot_sync_seen = 0;
+            Resync(now);
+        }
+        uptime_seen = 1; last_uptime = le32(f->data + 4);
+        break;
+    case 0x33B:
+        if (!power_client.outputs_pending || !outputs_wire_mask ||
+            f->data[0] != outputs_wire_mask || f->data[1] != outputs_wire_value ||
+            f->data[2] != power_client.outputs_sequence) return 0;
+        /* 先执行的纯关断只是完整意图的一部分，不把它当整条命令完成。 */
+        if (outputs_wire_mask != power_client.outputs_mask) return 1;
+        power_client.outputs_result = f->data[3];
+        power_client.outputs_actual = f->data[4];
+        if (!f->data[3] && (f->data[4] & f->data[0]) != f->data[1]) power_client.outputs_result = 2;
+        power_client.outputs_pending = 0;
+        /* 323优先级高于33B，旧输出失败ACK也可能晚于08成功ACK。 */
+        if (power_client.outputs_result && power_client.outputs_value && outputs_retry_after_sync)
+            PowerClient_RetryOutputs();
+        else outputs_retry_after_sync = 0;
+        break;
+    case 0x311: memcpy(power_client.fault, f->data, 8); break;
+    case 0x331:
+        memcpy(power_client.status, f->data, 8);
+        if (boot_sync_supported) {
+            if (f->data[7]) boot_sync_seen = 1;
+            else if (boot_sync_seen) {
+                boot_sync_seen = 0;
+                Resync(now);
+            }
+        }
+        /* 1.5的启动同步位由电管复位清零，不依赖uptime是否恰好回退。
+         * 旧协议没有该字段，不能把其保留字节当成反复重同步的依据。 */
+        if ((f->data[6] != desired[5].value || (boot_sync_supported && !f->data[7])) &&
+            !(power_client.config_pending_mask & 0x20U) &&
+            !(power_client.config_failed_mask & 0x20U)) Resync(now);
+        if (((f->data[0] >> 4) & 3U) != robot_state)
+            power_client.robot_ack_valid = 0;
+        break;
+    case 0x333: case 0x335: {
+        unsigned ch = f->standard_id == 0x335;
+        power_client.voltage_mv[ch] = le16(f->data);
+        power_client.current_ma[ch] = le16(f->data + 2);
+        power_client.power_mw[ch] = le32(f->data + 4);
+        break;
+    }
+    case 0x337:
+        if (f->data[0] != 0) return 0;
+        power_client.limit_w = le16(f->data + 2);
+        power_client.capacity_dj = le16(f->data + 4);
+        power_client.energy_dj = le16(f->data + 6);
+        break;
+    case 0x339:
+        if (!state_pending || f->data[0] != pending_state || f->data[1] != state_sequence ||
+            f->data[2] != 0 || f->data[3] != pending_state) return 0;
+        power_client.robot_ack_state = pending_state;
+        power_client.robot_ack_valid = 1;
+        state_pending = 0;
+        break;
+    case 0x323:
+        if (!power_client.parameter_pending || f->data[0] != parameter_request[0] ||
+            f->data[1] != parameter_request[1] || f->data[6] != parameter_request[6]) return 0;
+        power_client.parameter_actual = le32(f->data + 2);
+        power_client.parameter_result = f->data[7];
+        /* Readback mismatch remains visible as a failed execution. */
+        if (!f->data[7] && power_client.parameter_actual != le32(parameter_request + 2))
+            power_client.parameter_result = 2;
+        if (active_config >= 0) {
+            uint8_t bit=(uint8_t)(1U << active_config);
+            power_client.config_pending_mask &= (uint8_t)~bit;
+            if (power_client.parameter_result) power_client.config_failed_mask |= bit;
+            else power_client.config_failed_mask &= (uint8_t)~bit;
+        }
+        power_client.parameter_pending = 0;
+        active_config = -1;
+        /* 正常版允许先发输出；若它遇到主控重启前的旧事务/保护拒绝，
+         * 08成功同步后只重新申请一次。无周期强开，仍由电管原保护判断。 */
+        if (f->data[0] == 8U && !power_client.parameter_result) {
+            outputs_retry_after_sync = power_client.outputs_pending;
+            if (!power_client.outputs_pending && power_client.outputs_mask &&
+                power_client.outputs_value && power_client.outputs_result != 0U)
+                PowerClient_RetryOutputs();
+        }
+        break;
+    default: return 0;
+    }
+    for(unsigned i=0;i<6;i++) {
+        if(f->standard_id!=query_ids[i]+1U || !query_waiting[i])continue;
+        if(query_waiting[i]==2)power_client.query_recovered++;
+        query_waiting[i]=0;
+        break;
+    }
+    power_client.last_rx_ms = now;
+    power_client.seen = 1;
+    power_client.replies++;
+    return 1;
+}
+void PowerClient_Task(uint32_t now)
+{
+    /* 正常输出不等待08；应急开启只等旁路确认。混合意图中的OFF先执行，
+     * 不等任何模式/参数/在线状态，且不改变业务事务序号。 */
+    uint8_t mode_ready = !REFEREE_EMERGENCY_MODE ||
+                        (!(power_client.config_pending_mask & 0x20U) &&
+                         !(power_client.config_failed_mask & 0x20U));
+    if (power_client.outputs_pending && (int32_t)(now - outputs_due) >= 0) {
+        uint8_t mask = mode_ready ? power_client.outputs_mask :
+                       power_client.outputs_mask & (uint8_t)~power_client.outputs_value;
+        uint8_t values = power_client.outputs_value & mask;
+        if (mask) {
+            uint8_t d[8] = {mask, values, power_client.outputs_sequence};
+            if (BSP_Can_Send(0x33A, d, 8)) {
+                outputs_wire_mask = mask; outputs_wire_value = values;
+            } else power_client.tx_failed++;
+        }
+        outputs_due = now + 100U;
+    }
+    if (!power_client.parameter_pending) {
+        for (unsigned slot=0; slot<6; ++slot) {
+            unsigned i = slot == 0 ? 5U : slot - 1U; /* 全局模式08优先 */
+            if (!desired[i].dirty) continue;
+            if (StartParameter(desired[i].id,desired[i].channel,desired[i].value)) {
+                active_config=(int8_t)i; desired[i].dirty=0;
+            }
+            break;
+        }
+    }
+    /* 30 slots/s: each measurement/energy 10 Hz; status/fault/ping 1 Hz. */
+    if ((int32_t)(now - next_poll) >= 0) {
+        SendQuery(3U+poll_slot%3U,now,0);
+        if (poll_slot == 0) SendQuery(2,now,0);
+        if (poll_slot == 10) SendQuery(1,now,0);
+        if (poll_slot == 20) SendQuery(0,now,0);
+        poll_slot = (poll_slot + 1) % 30;
+        /* 33,33,34 ms per measurement cycle, no accumulated catch-up burst. */
+        if ((uint32_t)(now - next_poll) >= 100U) next_poll = now;
+        next_poll += poll_slot % 3 == 0 ? 34U : 33U;
+    }
+    for(unsigned i=0;i<6;i++) {
+        if(!query_waiting[i] || (int32_t)(now-query_due[i])<0)continue;
+        if(query_waiting[i]==1)SendQuery(i,now,1);
+        else {query_waiting[i]=0;power_client.query_unanswered++;}
+    }
+    if ((!power_client.robot_ack_valid || power_client.robot_ack_state != robot_state) &&
+        (int32_t)(now - state_due) >= 0) {
+        if (!state_pending || pending_state != robot_state) {
+            pending_state = robot_state;
+            state_sequence++;
+            state_pending = 1;
+        }
+        uint8_t data[8] = {pending_state, state_sequence};
+        if (!BSP_Can_Send(0x338, data, 8)) power_client.tx_failed++;
+        state_due = now + 100U;
+    }
+    if (power_client.parameter_pending && (int32_t)(now - parameter_due) >= 0) {
+        if (!BSP_Can_Send(0x322, parameter_request, 8)) power_client.tx_failed++;
+        parameter_due = now + 100U;
+    }
+}

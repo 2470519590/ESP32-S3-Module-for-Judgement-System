@@ -1,0 +1,126 @@
+==============================================================================
+ESP32_INT_DET Wi-Fi / ICMP communication test - statistical summary
+==============================================================================
+file        : ESP32_INT_DET\logs\node1.csv
+attempts    : 448   (seq 0..447, contiguous=True)
+target      : 10.123.59.173
+start       : 2026-08-25T14:00:17.143000+00:00
+end         : 2026-08-25T14:01:05.717000+00:00
+duration    : 48.578 s (monotonic) / 48.574 s (wall)  [diff -0.004 s]
+rate        : 9.22 attempts/s  -> interval 108.7 ms/sample
+
+------------------------------------------------------------------------------
+2. RELIABILITY (packet loss)
+------------------------------------------------------------------------------
+  ICMP echo sent     : 448
+  ICMP echo received : 448
+  lost (timeout)     : 0   -> overall loss = 0.000%
+  loss runs          : 0  max consecutive loss = 0 sample(s)
+
+------------------------------------------------------------------------------
+3. LATENCY (ICMP RTT, ms) - successful samples only
+------------------------------------------------------------------------------
+  RTT
+    n=448  mean=7.833  std=3.924  var=15.401  CV=50.10%
+    min=3.0  p1=3.0  p5=3.0  p25=5.0  p50=7.0  p75=10.0  p90=13.0  p95=14.6  p99=20.0  max=32.0
+    IQR=5.0  MAD=2.0  skew=1.373  kurtosis(excess)=3.496
+
+  percentile fine grid:
+    p5     =   3.00 ms
+    p10    =   4.00 ms
+    p25    =   5.00 ms
+    p50    =   7.00 ms
+    p75    =  10.00 ms
+    p80    =  11.00 ms
+    p85    =  12.00 ms
+    p90    =  13.00 ms
+    p95    =  14.65 ms
+    p97.5  =  17.00 ms
+    p99    =  20.00 ms
+    p99.5  =  21.76 ms
+    p99.9  =  27.53 ms
+
+  mean +- 1 sigma   : [3.91, 11.76] ms
+  mean +- 2 sigma   : [-0.02, 15.68] ms
+  samples > 50 ms   : 0 (0.00%)
+  samples > 100 ms  : 0 (0.00%)
+  samples > 200 ms  : 0 (0.00%)
+  outlier threshold (mean+3sigma) = 19.61 ms -> 6 sample(s) exceed it
+
+  JITTER  |RTT_i - RTT_i-1| (successive successes)
+    n=447  mean=4.045  std=3.502  var=12.267  CV=86.59%
+    min=0.0  p1=0.0  p5=0.0  p25=1.0  p50=3.0  p75=6.0  p90=8.0  p95=10.0  p99=16.1  max=26.0
+    IQR=5.0  MAD=2.0  skew=1.871  kurtosis(excess)=6.430
+  RFC3550-style mean deviation of RTT = 3.044 ms
+
+------------------------------------------------------------------------------
+4. LOGGER'S 1-SECOND WINDOW COLUMNS
+------------------------------------------------------------------------------
+  window_tx range   : 1 .. 11   (samples per completed-ish 1 s block)
+  window_tx counts  : {1: np.int64(47), 2: np.int64(47), 3: np.int64(47), 4: np.int64(47), 5: np.int64(47), 6: np.int64(47), 7: np.int64(46), 8: np.int64(46), 9: np.int64(46), 10: np.int64(26), 11: np.int64(2)}
+  window_loss_pct   : max = 0.00%, non-zero rows = 0
+  window_avg_ms     : 3.00 .. 17.00 ms, mean 7.87
+
+------------------------------------------------------------------------------
+5. TEMPORAL STABILITY (per 5 s bucket)
+------------------------------------------------------------------------------
+         t (s)   tx   rx   loss%     avg     p95     max
+      0-5       45   45    0.00    7.49   14.80   20.00
+      5-10      45   45    0.00    7.73   12.80   16.00
+     10-15      48   48    0.00    7.94   14.65   20.00
+     15-20      46   46    0.00    7.04   13.75   21.00
+     20-25      46   46    0.00    8.15   17.00   19.00
+     25-30      45   45    0.00    9.64   17.00   32.00
+     30-35      47   47    0.00    5.98   11.70   14.00
+     35-40      46   46    0.00    7.91   14.00   16.00
+     40-45      45   45    0.00    9.09   15.00   22.00
+     45-50      35   35    0.00    7.31   12.30   14.00
+
+  first  half (0-24s): loss=0.00%  mean RTT=7.66 ms  p95=14.00 ms  n=224
+  second half (24-49s): loss=0.00%  mean RTT=8.00 ms  p95=14.85 ms  n=224
+  Welch t = +0.93  (|t|>1.96 => halves differ at ~5%)
+  RTT drift        : +8.993 ms per 1000 s  (r = +0.032, no significant drift)
+
+------------------------------------------------------------------------------
+6. DISTRIBUTION SHAPE
+------------------------------------------------------------------------------
+  most frequent RTT values (1 ms quantisation of ICMP):
+       6.0 ms x   67  (14.96%)  ########################################
+       5.0 ms x   56  (12.50%)  #################################
+       8.0 ms x   44  ( 9.82%)  ##########################
+       3.0 ms x   43  ( 9.60%)  #########################
+       4.0 ms x   42  ( 9.38%)  #########################
+       7.0 ms x   38  ( 8.48%)  ######################
+       9.0 ms x   35  ( 7.81%)  ####################
+      10.0 ms x   24  ( 5.36%)  ##############
+      11.0 ms x   23  ( 5.13%)  #############
+      12.0 ms x   19  ( 4.24%)  ###########
+      14.0 ms x   19  ( 4.24%)  ###########
+      13.0 ms x   15  ( 3.35%)  ########
+  distinct values  : 21  (integer-valued: True)
+  mode=6 ms  median=7 ms  mean=7.83 ms  -> mean>=median => right-skewed tail
+
+  latency histogram:
+          <5 ms :   85 (18.97%)  ##############
+        5-10 ms :  240 (53.57%)  ########################################
+       10-15 ms :  100 (22.32%)  ################
+       15-20 ms :   17 ( 3.79%)  ##
+       20-25 ms :    5 ( 1.12%)
+       25-30 ms :    0 ( 0.00%)
+       30-40 ms :    1 ( 0.22%)
+       40-50 ms :    0 ( 0.00%)
+       50-75 ms :    0 ( 0.00%)
+      75-100 ms :    0 ( 0.00%)
+     100-200 ms :    0 ( 0.00%)
+       >=200 ms :    0 ( 0.00%)
+
+------------------------------------------------------------------------------
+7. VERDICT / KEY FINDINGS
+------------------------------------------------------------------------------
+  1. Link stability : 0.00% loss over 48.6 s (448 probes) -> EXCELLENT
+  2. Latency        : median 7 ms, mean 7.83 ms, p95 15 ms, max 32 ms
+  3. Jitter         : mean |delta| = 4.04 ms, p95 = 10 ms -> LOW
+  4. Consistency    : loss free for up to 448 consecutive probes (48.7 s), worst outage 0 ms
+  5. Drift          : stable over the run (Welch t=+0.93)
+  6. Timing budget  : observed worst-case RTT 32 ms is far below the 1000 ms ping timeout; a 100 ms control period would be SAFE
+  7. Caveat         : rtt_ms has 1 ms resolution and includes Windows ping process spawn cost, so it is an upper bound on true link latency.

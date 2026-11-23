@@ -12,17 +12,27 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_task_wdt.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "driver/rmt_encoder.h"
 #include "driver/rmt_tx.h"
 #include "driver/uart.h"
+#include "driver/gpio.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
 #include "robot_protocol.h"
+#include "board_pins.h"
+#include "referee/match_config.h"
+#include "wifi_feedback.h"
+#include "fault_led.h"
 #include "l431_link.h"
+#include "referee/referee_match.h"
+#include "referee/app_referee_can.h"
+#include "referee/power_client.h"
+#include "referee/comm_selftest.h"
 #include "controller_motion.h"
 #include "xbox_ble.h"
 
@@ -34,20 +44,25 @@
 #define CONFIG_ROBOT_TEST_MODE 0
 #endif
 #ifndef CONFIG_ROBOT_CHECKIN_WIFI_SSID
-#define CONFIG_ROBOT_CHECKIN_WIFI_SSID "CHECKIN"
+#define CONFIG_ROBOT_CHECKIN_WIFI_SSID "evil rats crazily squeak"
 #endif
-static volatile uint8_t s_wifi_profile;
+static volatile uint8_t s_wifi_profile = 2U;
 static volatile int s_wifi_requested = -1;
-static volatile int s_wifi_l431_synced = -1;
 static volatile bool s_wifi_switching;
 static volatile bool s_wifi_connection_pending;
 static volatile bool s_wifi_profile_unconfigured;
 static volatile uint8_t s_wifi_previous_profile;
 static volatile TickType_t s_wifi_retry_due;
 static volatile TickType_t s_wifi_retry_deadline;
+static volatile bool s_wifi_stable;
+static volatile bool s_local_match_active;
+static esp_netif_t *s_wifi_netif;
 static volatile bool s_wifi_selecting;
 static volatile uint8_t s_wifi_select_down_mod;
 static volatile uint8_t s_status_rgb_profile;
+static volatile bool s_comm_test_active, s_comm_test_flash;
+static volatile uint8_t s_comm_test_result,s_comm_test_seen,s_comm_test_missing;
+static volatile uint32_t s_comm_test_runs;
 static const char *server_ip_current(void)
 {
     (void)s_wifi_profile;
@@ -55,8 +70,11 @@ static const char *server_ip_current(void)
 }
 
 #define WIFI_CONNECTED_BIT BIT0
+#define WIFI_STARTED_BIT BIT1
+#define WIFI_STOPPED_BIT BIT2
+#define WIFI_DISCONNECTED_BIT BIT3
+#define WIFI_GOT_IP_BIT BIT4
 #define STATUS_PERIOD_MS 100U
-#define L431_LINK_TIMEOUT_MS 700U
 #define EVENT_QUEUE_LENGTH 16U
 #define DOWNLINK_BUFFER_SIZE 64U
 #define COMPLETED_DOWNLINK_CAPACITY 32U
@@ -65,33 +83,36 @@ static const char *server_ip_current(void)
 #define RELIABLE_RETRY_BACKOFF_MS 1000U
 #define DEVICE_ANNOUNCE_PERIOD_MS 2000U
 
-/* UART0 is the controller-facing port; UART1 is the L431PM link. */
+/* UART0 is the controller-facing port; referee slaves use TWAI CAN. */
 #define CONTROLLER_UART_TX_GPIO 43
 #define CONTROLLER_UART_RX_GPIO 44
-#define L431_UART_TX_GPIO 17
-#define L431_UART_RX_GPIO 18
 #define UART_RX_BUFFER_SIZE 512
 #define STATUS_RGB_GPIO 48
 #define STATUS_RGB_BRIGHTNESS 32U
 
 static const char *TAG = "robot_net";
+static void board_button_init(void)
+{
+    const gpio_config_t config = {
+        .pin_bit_mask = 1ULL << BOARD_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE, /* 原理图已有R4外部下拉。 */
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&config);
+    if (err != ESP_OK)
+        ESP_LOGE(TAG, "Reserved button GPIO%d init failed: %s", BOARD_BUTTON_GPIO, esp_err_to_name(err));
+}
 static SemaphoreHandle_t s_status_rgb_mutex;
-static SemaphoreHandle_t s_l431_tx_mutex;
+static SemaphoreHandle_t s_referee_mutex;
 static rmt_channel_handle_t s_status_rgb_channel;
 static rmt_encoder_handle_t s_status_rgb_encoder;
+static bool s_status_rgb_ready;
+static bool s_fault_led_active;
 static uint8_t s_status_rgb_data[3];
 static uint16_t read_u16le(const uint8_t *data);
 static int8_t xbox_axis_to_i8(uint16_t value);
-
-static int l431_uart_write(const void *data, size_t length)
-{
-    int result;
-    if (s_l431_tx_mutex == NULL) return -1;
-    xSemaphoreTake(s_l431_tx_mutex, portMAX_DELAY);
-    result = uart_write_bytes(UART_NUM_1, data, length);
-    xSemaphoreGive(s_l431_tx_mutex);
-    return result;
-}
 
 static const uint8_t s_status_rgb_profile_colors[3][3] = {
     {0U, 0U, STATUS_RGB_BRIGHTNESS},
@@ -113,66 +134,105 @@ static void status_rgb_init(void)
         .bit1 = {.duration0 = 6U, .level0 = 1U, .duration1 = 6U, .level1 = 0U},
         .flags = {.msb_first = 1U},
     };
-    ESP_ERROR_CHECK(rmt_new_tx_channel(&channel_config, &s_status_rgb_channel));
-    ESP_ERROR_CHECK(rmt_new_bytes_encoder(&encoder_config, &s_status_rgb_encoder));
-    ESP_ERROR_CHECK(rmt_enable(s_status_rgb_channel));
+    esp_err_t error = rmt_new_tx_channel(&channel_config, &s_status_rgb_channel);
+    if (error == ESP_OK) error = rmt_new_bytes_encoder(&encoder_config, &s_status_rgb_encoder);
+    if (error == ESP_OK) error = rmt_enable(s_status_rgb_channel);
+    s_status_rgb_ready = error == ESP_OK;
+    if (error != ESP_OK) ESP_LOGE(TAG, "Status LED unavailable: %s; business continues", esp_err_to_name(error));
 }
 
 static void status_rgb_set_profile(uint8_t profile)
 {
     if (profile > 2U) return;
+    if (!s_status_rgb_ready) return;
 
     /* The onboard LED accepts GRB bytes. Keep the level deliberately modest. */
     s_status_rgb_profile = profile;
+    if (s_fault_led_active) return;
     xSemaphoreTake(s_status_rgb_mutex, portMAX_DELAY);
+    esp_err_t error = rmt_tx_wait_all_done(s_status_rgb_channel, 0);
+    if (error != ESP_OK) { xSemaphoreGive(s_status_rgb_mutex); return; }
     memcpy(s_status_rgb_data, s_status_rgb_profile_colors[profile], sizeof(s_status_rgb_data));
-    ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_status_rgb_channel, -1));
+    if(s_comm_test_active || s_comm_test_flash)memset(s_status_rgb_data,0,sizeof(s_status_rgb_data));
     const rmt_transmit_config_t tx_config = {.loop_count = 0};
-    ESP_ERROR_CHECK(rmt_transmit(s_status_rgb_channel, s_status_rgb_encoder,
-                                 s_status_rgb_data, sizeof(s_status_rgb_data), &tx_config));
-    ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_status_rgb_channel, -1));
+    if (error == ESP_OK) error = rmt_transmit(s_status_rgb_channel, s_status_rgb_encoder,
+                                 s_status_rgb_data, sizeof(s_status_rgb_data), &tx_config);
+    if (error != ESP_OK) ESP_LOGE(TAG, "LED TX: %s", esp_err_to_name(error));
     xSemaphoreGive(s_status_rgb_mutex);
 }
 
-static void status_rgb_set_on(bool on)
+static bool status_rgb_set_on(bool on)
 {
+    if (!s_status_rgb_ready) return false;
     xSemaphoreTake(s_status_rgb_mutex, portMAX_DELAY);
+    esp_err_t error = rmt_tx_wait_all_done(s_status_rgb_channel, 0);
+    if (error != ESP_OK) { xSemaphoreGive(s_status_rgb_mutex); return false; }
     const uint8_t profile = s_wifi_selecting ? s_wifi_select_down_mod : s_status_rgb_profile;
-    if (on) memcpy(s_status_rgb_data, s_status_rgb_profile_colors[profile],
+    if (s_fault_led_active) {
+        s_status_rgb_data[0] = s_status_rgb_data[2] = 0;
+        s_status_rgb_data[1] = on ? STATUS_RGB_BRIGHTNESS : 0U;
+    } else if (on) memcpy(s_status_rgb_data, s_status_rgb_profile_colors[profile],
                    sizeof(s_status_rgb_data));
     else memset(s_status_rgb_data, 0, sizeof(s_status_rgb_data));
-    ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_status_rgb_channel, -1));
+    if(!s_fault_led_active && s_comm_test_active){
+        memset(s_status_rgb_data,0,sizeof(s_status_rgb_data));
+    } else if(!s_fault_led_active && s_comm_test_flash){
+        memset(s_status_rgb_data,0,sizeof(s_status_rgb_data));
+        if(on)s_status_rgb_data[1]=STATUS_RGB_BRIGHTNESS; /* GRB红色 */
+    }
     const rmt_transmit_config_t tx_config = {.loop_count = 0};
-    ESP_ERROR_CHECK(rmt_transmit(s_status_rgb_channel, s_status_rgb_encoder,
-                                 s_status_rgb_data, sizeof(s_status_rgb_data), &tx_config));
-    ESP_ERROR_CHECK(rmt_tx_wait_all_done(s_status_rgb_channel, -1));
+    if (error == ESP_OK) error = rmt_transmit(s_status_rgb_channel, s_status_rgb_encoder,
+                                 s_status_rgb_data, sizeof(s_status_rgb_data), &tx_config);
+    if (error != ESP_OK) ESP_LOGE(TAG, "LED TX: %s", esp_err_to_name(error));
     xSemaphoreGive(s_status_rgb_mutex);
+    return error == ESP_OK;
 }
 
 static void status_rgb_task(void *arg)
 {
     bool previous_on = true;
     bool previous_blinking = false;
+    bool previous_test_flash=false;
+    bool previous_test_active=false;
     TickType_t next_toggle = xTaskGetTickCount();
     (void)arg;
+    if (s_fault_led_active) {
+        TickType_t phase_start = next_toggle;
+        bool was_red = false;
+        while (true) {
+            const TickType_t elapsed = xTaskGetTickCount() - phase_start;
+            const TickType_t cycle = pdMS_TO_TICKS(4000U);
+            phase_start += (elapsed / cycle) * cycle;
+            const bool red = fault_led_red((uint32_t)((elapsed % cycle) * portTICK_PERIOD_MS));
+            if (red != was_red && status_rgb_set_on(red)) was_red = red;
+            vTaskDelayUntil(&next_toggle, pdMS_TO_TICKS(50U));
+        }
+    }
     while (true) {
-        const bool blinking = s_wifi_selecting || s_wifi_switching || s_wifi_connection_pending;
+        const bool test_flash=s_comm_test_flash;
+        const bool test_active=s_comm_test_active;
+        const bool blinking = test_flash || wifi_feedback_blinking(s_wifi_stable,
+            s_wifi_selecting, s_wifi_switching, s_wifi_connection_pending);
         const TickType_t now = xTaskGetTickCount();
         bool on = previous_on;
-        if (!blinking) {
-            on = true;
-            next_toggle = now + pdMS_TO_TICKS(250U);
-        } else if (!previous_blinking) {
+        if (test_active) {
             on = false;
-            next_toggle = now + pdMS_TO_TICKS(250U);
+        } else if (!blinking) {
+            on = true;
+            next_toggle = now + pdMS_TO_TICKS(test_flash ? 100U : 250U);
+        } else if (!previous_blinking || test_flash != previous_test_flash || previous_test_active) {
+            on = false;
+            next_toggle = now + pdMS_TO_TICKS(test_flash ? 100U : 250U);
         } else if ((int32_t)(now - next_toggle) >= 0) {
             on = !on;
-            next_toggle = now + pdMS_TO_TICKS(250U);
+            next_toggle = now + pdMS_TO_TICKS(test_flash ? 100U : 250U);
         }
-        if (on != previous_on || blinking != previous_blinking) {
+        if (on != previous_on || blinking != previous_blinking || test_flash!=previous_test_flash || test_active!=previous_test_active) {
             status_rgb_set_on(on);
             previous_on = on;
             previous_blinking = blinking;
+            previous_test_flash=test_flash;
+            previous_test_active=test_active;
         }
         vTaskDelay(pdMS_TO_TICKS(50U));
     }
@@ -180,7 +240,6 @@ static void status_rgb_task(void *arg)
 static EventGroupHandle_t s_events;
 static SemaphoreHandle_t s_status_mutex;
 static QueueHandle_t s_event_queue;
-static QueueHandle_t s_l431_ack_queue;
 static QueueHandle_t s_downlink_queue;
 static SemaphoreHandle_t s_reliable_mutex;
 static SemaphoreHandle_t s_completed_mutex;
@@ -189,23 +248,22 @@ static volatile uint8_t s_motion;
 static l431_threshold_t s_threshold_state[4];
 static TickType_t s_threshold_tick[4];
 static bool s_threshold_seen[4];
-static volatile bool s_l431_status_seen;
-static volatile TickType_t s_l431_last_status_tick;
-static volatile uint8_t s_l431_valid_status_count;
-static volatile bool s_l431_link_up;
-/* L431-derived controller blocking only follows confirmed death. Link loss, the
- * preparation state, disabled shooting, and power state must not disable
- * driving input.  Keep the death state across a temporary L431 disconnect. */
+static volatile bool s_referee_ready;
+static volatile bool s_power_online;
+/* Death and explicit GAME_END zero control. Preparation and CAN link loss do
+ * not gate input or network registration. Keep death across node disconnects. */
 static volatile bool s_controller_death_blocked;
-/* Server power commands only gate controller output; never switch L431 MOS. */
-static volatile bool s_controller_soft_power_off;
+static volatile bool s_controller_match_ended;
+static uint32_t s_overheat_damage;
+static uint8_t s_outputs_pending, s_outputs_result, s_outputs_actual;
+static uint8_t s_power_config_pending, s_power_config_failed, s_power_emergency_actual;
+/* Server power commands request actual L431 MOS outputs through CAN. */
+
 /* A physical ESP32 is anonymous until the server assigns a robot ID to its
  * factory Wi-Fi MAC.  This prevents two newly flashed boards from both
  * claiming robot 1 on the same test network. */
 static uint8_t s_robot_id;
 static uint8_t s_device_mac[6];
-static uint8_t s_controller_mac[6];
-static bool s_controller_assigned;
 static volatile uint32_t s_event_queue_drops;
 static volatile uint32_t s_udp_send_failures;
 /* Set after an NVS assignment commit so the server's current device table is
@@ -236,15 +294,11 @@ typedef struct {
     uint16_t hp;
 } pending_event_t;
 
-typedef struct {
-    uint8_t command;
-    uint32_t transaction_id;
-    uint8_t result;
-} l431_ack_t;
+
 
 typedef struct {
     uint8_t frame_type;
-    uint8_t l431_command;
+    uint8_t referee_command;
     uint16_t hp;
     uint8_t node, profile;
     uint32_t threshold;
@@ -255,7 +309,7 @@ typedef struct {
 typedef struct __attribute__((packed)) {
     uint8_t frame_type;
     uint8_t robot_id;
-    /* 0xFF means a locally generated test event.  Real L431 events retain
+    /* 0xFF means a locally generated test event.  Real referee events retain
      * their UART sequence so a retransmission cannot create another UDP
      * transaction. */
     uint8_t l431_sequence;
@@ -280,7 +334,7 @@ static completed_downlink_t s_completed_downlinks[COMPLETED_DOWNLINK_CAPACITY];
 static uint8_t s_completed_downlink_next;
 
 static bool queue_event(robot_frame_type_t frame_type, uint16_t hp);
-static void l431_on_threshold(const l431_threshold_t *state, void *context)
+static void referee_on_threshold(const l431_threshold_t *state, void *context)
 {
     (void)context;
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
@@ -299,23 +353,32 @@ static void send_server_ack(int sock, const struct sockaddr_in *peer,
                             uint8_t acked_type, uint32_t transaction_id,
                             uint8_t result);
 
-static bool send_l431_event_ack(l431_event_t event, uint8_t sequence)
+static void clear_revive_requests(void)
 {
-    uint8_t frame[4];
-    if (event == L431_EVENT_DEATH) frame[0] = 0xE3U;
-    else if (event == L431_EVENT_REVIVE) frame[0] = 0xE4U;
-    else if (event == L431_EVENT_REVIVE_REQUEST) frame[0] = 0xE8U;
-    else return false;
-    frame[1] = (uint8_t)((frame[0] << 4U) | (frame[0] >> 4U));
-    frame[2] = sequence;
-    frame[3] = l431_link_crc8(frame, 3U);
-    return l431_uart_write(frame, sizeof(frame)) == sizeof(frame);
+    xSemaphoreTake(s_reliable_mutex, portMAX_DELAY);
+    bool changed = false;
+    for (uint8_t i = 0; i < RELIABLE_EVENT_CAPACITY; ++i) {
+        if (s_reliable_events[i].persisted.frame_type == ROBOT_FRAME_REVIVE_REQUEST) {
+            memset(&s_reliable_events[i], 0, sizeof(s_reliable_events[i]));
+            changed = true;
+        }
+    }
+    if (changed) (void)persist_reliable_events();
+    xSemaphoreGive(s_reliable_mutex);
 }
 
-/* Fail closed: no L431PM state has been confirmed at ESP32 boot. */
+static bool ack_referee_event(l431_event_t event, uint8_t sequence)
+{
+    RefereeMatch_AckEvent(event, sequence);
+    return true;
+}
+
+/* No peripheral sample at boot. Network registration/reporting still runs;
+ * DEVICE_HEALTH describes availability separately from the cached values. */
 static robot_state_t s_state;
 
-static void l431_on_status(const l431_status_t *status, void *context)
+
+static void referee_on_status(const l431_status_t *status, void *context)
 {
     (void)context;
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
@@ -328,7 +391,7 @@ static void l431_on_status(const l431_status_t *status, void *context)
     s_state.device_online_mask = status->device_online_mask;
     xSemaphoreGive(s_status_mutex);
     if (status->alive) s_controller_death_blocked = false;
-    else s_controller_death_blocked = true;
+    else if (s_local_match_active) s_controller_death_blocked = true;
     if (status->alive) {
         bool removed = false;
         xSemaphoreTake(s_reliable_mutex, portMAX_DELAY);
@@ -340,29 +403,22 @@ static void l431_on_status(const l431_status_t *status, void *context)
         if (removed) (void)persist_reliable_events();
         xSemaphoreGive(s_reliable_mutex);
     }
-    s_l431_status_seen = true;
-    s_l431_last_status_tick = xTaskGetTickCount();
-    if (s_l431_valid_status_count < 3U) ++s_l431_valid_status_count;
-    if (!s_l431_link_up && s_l431_valid_status_count >= 3U) {
-        s_l431_link_up = true;
-        if (robot_id_snapshot() != 0U)
-            (void)queue_event(ROBOT_FRAME_REFEREE_LINK_UP, 0U);
-    }
+    s_referee_ready = true;
+
 }
 
-static void l431_on_event(l431_event_t event, uint8_t sequence, void *context)
+static void referee_on_event(l431_event_t event, uint8_t sequence, void *context)
 {
     bool accepted = false;
     (void)context;
     switch (event) {
-    /* Persist before acknowledging L431.  This prevents an ESP32 reset in
-     * the UART-to-UDP handoff window from losing a death/revive event. */
+    /* Persist before acknowledging the native match queue.  This prevents an ESP32 reset in
+     * the local-to-UDP handoff window from losing a death/revive event. */
     case L431_EVENT_DEATH:
-        s_controller_death_blocked = true;
+        /* 事件可能在START后补发；控制权限只跟随当前本地状态。 */
         accepted = enqueue_reliable_event(ROBOT_FRAME_DEATH, sequence);
         break;
     case L431_EVENT_REVIVE:
-        s_controller_death_blocked = false;
         accepted = enqueue_reliable_event(ROBOT_FRAME_REVIVE, sequence);
         break;
     case L431_EVENT_REVIVE_REQUEST:
@@ -385,45 +441,66 @@ static void l431_on_event(l431_event_t event, uint8_t sequence, void *context)
         break;
     default: break;
     }
-    if (accepted && !send_l431_event_ack(event, sequence))
-        ESP_LOGW(TAG, "Cannot acknowledge L431 event 0x%02X seq=%u", event, sequence);
+    if (accepted && !ack_referee_event(event, sequence))
+        ESP_LOGW(TAG, "Cannot acknowledge referee event 0x%02X seq=%u", event, sequence);
 }
 
-static void l431_on_ack(uint8_t command, uint32_t transaction_id,
-                        uint8_t result, void *context)
+static bool watch_current_task(void)
 {
-    const l431_ack_t ack = {
-        .command = command,
-        .transaction_id = transaction_id,
-        .result = result,
-    };
-    (void)context;
-    (void)xQueueSend(s_l431_ack_queue, &ack, 0);
+    const esp_err_t error = esp_task_wdt_add(NULL);
+    if (error != ESP_OK)
+        ESP_LOGE(TAG, "Task watchdog subscription failed: %s", esp_err_to_name(error));
+    return error == ESP_OK;
 }
 
-static void __attribute__((unused)) l431_uart_task(void *arg)
+static void referee_can_task(void *arg)
 {
-    uint8_t buffer[64];
+    int gun_profile = -1;
     (void)arg;
+    const bool watched = watch_current_task();
     while (true) {
-        const int count = uart_read_bytes(UART_NUM_1, buffer, sizeof(buffer),
-                                          pdMS_TO_TICKS(100));
-        for (int index = 0; index < count; ++index) l431_link_feed(buffer[index]);
-    }
-}
-
-static void __attribute__((unused)) l431_link_monitor_task(void *arg)
-{
-    (void)arg;
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        if (s_l431_link_up &&
-            (xTaskGetTickCount() - s_l431_last_status_tick) >= pdMS_TO_TICKS(L431_LINK_TIMEOUT_MS)) {
-            s_l431_link_up = false;
-            s_l431_valid_status_count = 0U;
-            s_l431_status_seen = false;
-            (void)queue_event(ROBOT_FRAME_REFEREE_LINK_DOWN, 0U);
+        const uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+        xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+        CommSelftest_Button(now,
+            gpio_get_level(BOARD_BUTTON_GPIO)==BOARD_BUTTON_ACTIVE_LEVEL);
+        if(comm_selftest.active && !s_comm_test_active){
+            s_comm_test_active=true;RefereeMatch_SetPaused(1,now);
+            ESP_LOGI(TAG,"Communication self-test started: 3 seconds");
         }
+        const uint8_t profile=s_wifi_profile;
+        if(gun_profile!=profile){
+            APP_RefereeCan_RequestGunNetworkProfile(profile);
+            gun_profile=profile;
+        }
+        APP_RefereeCan_SetMotion(s_motion);
+        APP_RefereeCan_Task(now);
+        CommSelftest_Tick(now);
+        if(!comm_selftest.active && s_comm_test_active){
+            RefereeMatch_SetPaused(0,now);s_comm_test_active=false;
+            ESP_LOGI(TAG,"Communication self-test result=%u seen=0x%02X missing=0x%02X",
+                comm_selftest.result,comm_selftest.seen,comm_selftest.missing);
+        }
+        s_comm_test_flash=CommSelftest_RedFlash(now);
+        s_comm_test_result=comm_selftest.result;s_comm_test_seen=comm_selftest.seen;
+        s_comm_test_missing=comm_selftest.missing;s_comm_test_runs=comm_selftest.runs;
+        RefereeMatch_Task(now);
+        s_controller_death_blocked = !RefereeMatch_IsAlive();
+        s_overheat_damage = referee_match_diagnostics.overheat_damage;
+        s_outputs_pending = power_client.outputs_pending;
+        s_outputs_result = power_client.outputs_result;
+        s_outputs_actual = (power_client.status[0] >> 2U) & 3U;
+        s_power_config_pending = power_client.config_pending_mask;
+        s_power_config_failed = power_client.config_failed_mask;
+        s_power_emergency_actual = power_client.status[6];
+        const bool power_online = PowerClient_Online(now);
+        if (power_online != s_power_online) {
+            s_power_online = power_online;
+            if (robot_id_snapshot() != 0U)
+                (void)queue_event(power_online ? ROBOT_FRAME_REFEREE_LINK_UP : ROBOT_FRAME_REFEREE_LINK_DOWN, 0U);
+        }
+        xSemaphoreGive(s_referee_mutex);
+        if (watched) (void)esp_task_wdt_reset();
+        vTaskDelay(1);
     }
 }
 
@@ -499,9 +576,12 @@ static bool enqueue_reliable_event(robot_frame_type_t frame_type, uint8_t l431_s
         if (l431_sequence != 0xFFU &&
             event->persisted.frame_type == (uint8_t)frame_type &&
             event->persisted.l431_sequence == l431_sequence) {
-            queued = true;
-            break;
+            xSemaphoreGive(s_reliable_mutex);
+            return true;
         }
+    }
+    for (uint8_t index = 0; index < RELIABLE_EVENT_CAPACITY; ++index) {
+        reliable_event_t *event = &s_reliable_events[index];
         if (event->persisted.frame_type == 0U) {
             event->persisted.frame_type = (uint8_t)frame_type;
             event->persisted.robot_id = robot_id;
@@ -557,6 +637,7 @@ bool robot_network_publish_shoot_disabled(void)
 #if CONFIG_ROBOT_TEST_MODE
 static void robot_test_task(void *arg)
 {
+    robot_network_set_status(ROBOT_HP_MAX, true, true);
     while (true) {
         const uint32_t delay_ms = 3000U + (esp_random() % 3001U);
         vTaskDelay(pdMS_TO_TICKS(delay_ms));
@@ -567,9 +648,9 @@ static void robot_test_task(void *arg)
         xSemaphoreGive(s_status_mutex);
 
         if (!state.alive) {
-            robot_network_set_status(200, true, true);
+            robot_network_set_status(ROBOT_HP_MAX, true, true);
             (void)robot_network_publish_revive();
-            ESP_LOGI(TAG, "TEST: revive, hp=200");
+            ESP_LOGI(TAG, "TEST: revive, hp=%u", (unsigned int)ROBOT_HP_MAX);
             continue;
         }
 
@@ -630,79 +711,91 @@ static bool downlink_targets_this_robot(uint8_t target_robot_id)
     return target_robot_id != 0U && target_robot_id == robot_id_snapshot();
 }
 
-static uint8_t forward_l431_command(uint8_t command, uint32_t transaction_id,
+static uint8_t execute_referee_command(uint8_t command, uint32_t transaction_id,
                                     uint16_t hp, uint8_t node, uint8_t profile,
                                     uint32_t threshold)
 {
-    uint8_t frame[13];
-    const uint8_t length = command == 0xC9U ? 13U :
-        ((command == 0xC3U || command == 0xC7U || command == 0xC8U) ? 9U : 7U);
-    l431_ack_t ack;
-
-    /* Defense in depth: server control must never reach physical MOS commands. */
-    if (command == 0xC5U || command == 0xC6U) return 1U;
-
-    /* Do not acknowledge a command as executed when the referee link is absent. */
-    if (!s_l431_status_seen) return 2U;
-
-    frame[0] = command;
-    frame[1] = (uint8_t)((command << 4U) | (command >> 4U));
-    frame[2] = (uint8_t)transaction_id;
-    frame[3] = (uint8_t)(transaction_id >> 8U);
-    frame[4] = (uint8_t)(transaction_id >> 16U);
-    frame[5] = (uint8_t)(transaction_id >> 24U);
-    if (length == 9U) {
-        frame[6] = (uint8_t)hp;
-        frame[7] = (uint8_t)(hp >> 8U);
+    (void)transaction_id; /* UDP transaction deduplication stays in the caller. */
+    xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+    uint8_t result = RefereeMatch_Command(command, hp, node, profile, threshold,
+        (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    if (result == 0U && command == 0xC1U) s_controller_match_ended = false;
+    if (result == 0U && command == 0xC2U) s_controller_match_ended = true;
+    if (result == 0U && command == 0xC1U) {
+        s_local_match_active = true;
+        s_controller_death_blocked = false;
+        robot_network_set_status(ROBOT_HP_MAX, true, true);
+        xSemaphoreTake(s_status_mutex, portMAX_DELAY);
+        s_state.heat = 0;
+        s_overheat_damage = 0;
+        xSemaphoreGive(s_status_mutex);
     }
-    if (length == 13U) {
-        frame[6] = node; frame[7] = profile;
-        memcpy(&frame[8], &threshold, 4U);
-    }
-    frame[length - 1U] = l431_link_crc8(frame, (uint8_t)(length - 1U));
-    ESP_LOGI(TAG, "L431 TX cmd=0x%02X tx=%" PRIu32 " len=%u crc=0x%02X",
-             command, transaction_id, length, frame[length - 1U]);
-    if (l431_uart_write(frame, length) != length) return 2U;
-
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(200);
-    while (xTaskGetTickCount() < deadline) {
-        const TickType_t remaining = deadline - xTaskGetTickCount();
-        if (xQueueReceive(s_l431_ack_queue, &ack, remaining) != pdPASS) break;
-        if (ack.command == command && ack.transaction_id == transaction_id) {
-            ESP_LOGI(TAG, "L431 ACK cmd=0x%02X tx=%" PRIu32 " result=%u",
-                     command, transaction_id, ack.result);
-            return (ack.result <= 2U) ? ack.result : 2U;
-        }
-    }
-    ESP_LOGW(TAG, "L431 ACK timeout cmd=0x%02X tx=%" PRIu32, command, transaction_id);
-    return 2U;
+    if (result == 0U && (command == 0xC1U || command == 0xC2U))
+        clear_revive_requests();
+    xSemaphoreGive(s_referee_mutex);
+    return result;
 }
 
 static void downlink_command_task(void *arg)
 {
     downlink_command_t work;
-    const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+    int sock = -1;
+    uint32_t power_tx = 0;
+    uint8_t power_type = 0;
+    uint8_t power_sequence = 0;
+    bool power_waiting = false;
+    struct sockaddr_in power_peer = {0};
     (void)arg;
-    if (sock < 0) {
-        ESP_LOGE(TAG, "Cannot create UDP command-ACK socket");
-        vTaskDelete(NULL);
-        return;
-    }
     while (true) {
-        if (xQueueReceive(s_downlink_queue, &work, portMAX_DELAY) != pdPASS) continue;
+        if (sock < 0) sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+        if (power_waiting) {
+            xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+            bool pending = power_client.outputs_pending;
+            uint8_t applied = power_client.outputs_result;
+            bool replaced = power_sequence != power_client.outputs_sequence;
+            xSemaphoreGive(s_referee_mutex);
+            if (!pending || replaced) {
+                uint8_t final = !replaced && applied == 0U ? 0U : 1U;
+                remember_completed_downlink(power_type, power_tx, final);
+                send_server_ack(sock, &power_peer, power_type, power_tx, final);
+                power_waiting = false;
+            }
+        }
+        if (xQueueReceive(s_downlink_queue, &work, pdMS_TO_TICKS(100U)) != pdPASS) {
+            continue;
+        }
         uint8_t result;
         if (work.frame_type == 0U) {
-            result = forward_l431_command(work.l431_command, work.transaction_id, work.hp, 0U, 0U, 0U);
-            if (result == 0U) s_wifi_l431_synced = work.hp;
+            result = execute_referee_command(work.referee_command, work.transaction_id, work.hp, 0U, 0U, 0U);
             continue;
         }
         if (!find_completed_downlink(work.frame_type, work.transaction_id, &result)) {
-            if (work.frame_type == ROBOT_FRAME_FORCE_POWER_OFF ||
+            if (work.frame_type == ROBOT_FRAME_GAME_START) {
+                result = execute_referee_command(0xC1U, work.transaction_id, 0U, 0U, 0U, 0U);
+            } else if (work.frame_type == ROBOT_FRAME_FORCE_POWER_OFF ||
                 work.frame_type == ROBOT_FRAME_FORCE_POWER_ON) {
-                s_controller_soft_power_off = work.frame_type == ROBOT_FRAME_FORCE_POWER_OFF;
-                result = 0U;
+                xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+                if (REFEREE_EMERGENCY_MODE || RefereeMatch_IsPaused()) {
+                    result = REFEREE_COMMAND_IGNORED;
+                    ESP_LOGW(TAG, "Emergency: server power command 0x%02X ignored", work.frame_type);
+                } else {
+                    if (power_tx != work.transaction_id || power_type != work.frame_type) {
+                        if (power_waiting) {
+                            send_server_ack(sock, &power_peer, power_type, power_tx, 1U);
+                            remember_completed_downlink(power_type, power_tx, 1U);
+                        }
+                        RefereeMatch_ForcePower(work.frame_type == ROBOT_FRAME_FORCE_POWER_ON);
+                        power_tx = work.transaction_id; power_type = work.frame_type;
+                        power_peer = work.peer;
+                        power_waiting = true;
+                        power_sequence = power_client.outputs_sequence;
+                    }
+                    result = power_client.outputs_pending ? 2U :
+                             power_client.outputs_result == 0U ? 0U : 1U;
+                }
+                xSemaphoreGive(s_referee_mutex);
             } else {
-                result = forward_l431_command(work.l431_command, work.transaction_id, work.hp,
+                result = execute_referee_command(work.referee_command, work.transaction_id, work.hp,
                                                work.node, work.profile, work.threshold);
             }
             if (result != 2U)
@@ -717,12 +810,17 @@ static void downlink_command_task(void *arg)
             (void)persist_reliable_events();
             xSemaphoreGive(s_reliable_mutex);
         }
+        if (result == 0U && work.frame_type == ROBOT_FRAME_GAME_END) {
+            s_local_match_active = false;
+        }
+        if (result == REFEREE_COMMAND_IGNORED)
+            ESP_LOGW(TAG, "Emergency: command 0x%02X ignored by mode/START interval", work.frame_type);
         send_server_ack(sock, &work.peer, work.frame_type, work.transaction_id, result);
     }
 }
 
-static void dispatch_l431_command(int sock, const struct sockaddr_in *peer,
-                                  uint8_t frame_type, uint8_t l431_command,
+static void dispatch_referee_command(int sock, const struct sockaddr_in *peer,
+                                  uint8_t frame_type, uint8_t referee_command,
                                   uint32_t transaction_id, uint16_t hp)
 {
     uint8_t result;
@@ -732,7 +830,7 @@ static void dispatch_l431_command(int sock, const struct sockaddr_in *peer,
     }
     const downlink_command_t work = {
         .frame_type = frame_type,
-        .l431_command = l431_command,
+        .referee_command = referee_command,
         .hp = hp,
         .transaction_id = transaction_id,
         .peer = *peer,
@@ -786,9 +884,8 @@ static void send_device_health(int sock, const struct sockaddr_in *server)
     xSemaphoreTake(s_status_mutex, portMAX_DELAY);
     state = s_state;
     xSemaphoreGive(s_status_mutex);
-    if (s_l431_link_up) {
-        component_online = (uint8_t)(0x01U | ((state.device_online_mask & 0x1FU) << 1U));
-    }
+    component_online = (uint8_t)((s_power_online ? 0x01U : 0U) |
+                                 ((state.device_online_mask & 0x1FU) << 1U));
     const robot_device_health_v2_frame_t health = {
         .magic = ROBOT_PROTOCOL_MAGIC,
         .version = ROBOT_PROTOCOL_VERSION,
@@ -797,6 +894,26 @@ static void send_device_health(int sock, const struct sockaddr_in *server)
         .component_online = component_online,
     };
     send_frame(sock, server, &health, sizeof(health));
+}
+
+static void send_penalty_status(int sock, const struct sockaddr_in *server)
+{
+    /* 与命中事件分开记录超热扣血；不为处罚生成HIT。 */
+    struct __attribute__((packed)) {
+        uint16_t magic;
+        uint8_t version, type, robot;
+        uint32_t damage;
+        uint8_t outputs, pending, result;
+    } frame = {ROBOT_PROTOCOL_MAGIC, ROBOT_PROTOCOL_VERSION, ROBOT_FRAME_PENALTY_STATUS,
+        robot_id_snapshot(), s_overheat_damage, s_outputs_actual,
+        s_outputs_pending, s_outputs_result};
+    send_frame(sock, server, &frame, sizeof(frame));
+    const uint8_t mode[9] = {0x54,0x52,ROBOT_PROTOCOL_VERSION,0x11,robot_id_snapshot(),
+        REFEREE_EMERGENCY_MODE,s_power_emergency_actual,s_power_config_pending,s_power_config_failed};
+    send_frame(sock, server, mode, sizeof(mode));
+    const uint8_t selftest[10]={0x54,0x52,ROBOT_PROTOCOL_VERSION,0x12,robot_id_snapshot(),
+        s_comm_test_active,s_comm_test_result,s_comm_test_seen,s_comm_test_missing,(uint8_t)s_comm_test_runs};
+    send_frame(sock,server,selftest,sizeof(selftest));
 }
 
 static bool send_device_announce(int sock, const struct sockaddr_in *server)
@@ -808,11 +925,8 @@ static bool send_device_announce(int sock, const struct sockaddr_in *server)
     };
     xSemaphoreTake(s_identity_mutex, portMAX_DELAY);
     announce.robot_id = s_robot_id;
-    if (s_controller_assigned) {
-        memcpy(announce.controller_mac, s_controller_mac,
-               sizeof(announce.controller_mac));
-    }
     xSemaphoreGive(s_identity_mutex);
+    xbox_ble_get_connected_address(announce.controller_mac);
     memcpy(announce.device_mac, s_device_mac, sizeof(announce.device_mac));
     announce.event_queue_drops = s_event_queue_drops;
     announce.udp_send_failures = s_udp_send_failures;
@@ -822,22 +936,17 @@ static bool send_device_announce(int sock, const struct sockaddr_in *server)
 
 static uint8_t save_assignment(uint8_t robot_id, const uint8_t mac[6])
 {
+    /* Wire compatibility only: controller MAC is device telemetry, never a binding. */
+    (void)mac;
     nvs_handle_t handle;
-    bool all_zero = true;
-    for (uint8_t index = 0U; index < 6U; ++index)
-        if (mac[index] != 0U) all_zero = false;
-    if (robot_id == 0U || all_zero) return 2U;
+    if (robot_id == 0U) return 1U;
     if (nvs_open("robot", NVS_READWRITE, &handle) != ESP_OK) return 2U;
     esp_err_t error = nvs_set_u8(handle, "robot_id", robot_id);
-    if (error == ESP_OK) error = nvs_set_blob(handle, "xbox_mac", mac, 6U);
     if (error == ESP_OK) error = nvs_commit(handle);
     nvs_close(handle);
     if (error != ESP_OK) return 2U;
-    if (!xbox_ble_set_target_address(mac)) return 2U;
     xSemaphoreTake(s_identity_mutex, portMAX_DELAY);
     s_robot_id = robot_id;
-    memcpy(s_controller_mac, mac, sizeof(s_controller_mac));
-    s_controller_assigned = true;
     s_device_announce_pending = true;
     xSemaphoreGive(s_identity_mutex);
     return 0U;
@@ -880,17 +989,9 @@ static void load_assignment(void)
 {
     nvs_handle_t handle;
     uint8_t stored_robot_id;
-    uint8_t mac[6];
-    size_t mac_length = sizeof(mac);
     if (nvs_open("robot", NVS_READONLY, &handle) != ESP_OK) return;
-    if (nvs_get_u8(handle, "robot_id", &stored_robot_id) == ESP_OK &&
-        nvs_get_blob(handle, "xbox_mac", mac, &mac_length) == ESP_OK && mac_length == sizeof(mac))
-    {
-        (void)xbox_ble_set_target_address(mac);
+    if (nvs_get_u8(handle, "robot_id", &stored_robot_id) == ESP_OK)
         s_robot_id = stored_robot_id;
-        memcpy(s_controller_mac, mac, sizeof(s_controller_mac));
-        s_controller_assigned = true;
-    }
     size_t pending_length = sizeof(s_reliable_events);
     if (nvs_get_blob(handle, "pending", s_reliable_events, &pending_length) == ESP_OK &&
         pending_length == sizeof(s_reliable_events)) {
@@ -905,12 +1006,12 @@ static void load_assignment(void)
     if (nvs_get_blob(handle, "down_ack", s_completed_downlinks, &completed_length) != ESP_OK ||
         completed_length != sizeof(s_completed_downlinks))
         memset(s_completed_downlinks, 0, sizeof(s_completed_downlinks));
-    /* Soft blocking is RAM-only. Old physical-power ACKs must not suppress it. */
-    for (uint8_t i = 0U; i < COMPLETED_DOWNLINK_CAPACITY; ++i) {
-        if (s_completed_downlinks[i].frame_type == ROBOT_FRAME_FORCE_POWER_OFF ||
-            s_completed_downlinks[i].frame_type == ROBOT_FRAME_FORCE_POWER_ON)
+    /* Native match state and controller soft blocking are RAM-only. A cached
+     * ACK must not claim a pre-reset state-changing command ran in this boot.
+     * Preserve only assignment ACKs: assignment itself was restored from NVS. */
+    for (uint8_t i = 0U; i < COMPLETED_DOWNLINK_CAPACITY; ++i)
+        if (s_completed_downlinks[i].frame_type != ROBOT_FRAME_ASSIGNMENT)
             memset(&s_completed_downlinks[i], 0, sizeof(s_completed_downlinks[i]));
-    }
     s_completed_downlink_next = 0U;
     nvs_close(handle);
 }
@@ -923,6 +1024,7 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         peer->sin_port != htons(CONFIG_ROBOT_SERVER_PORT)) return;
     if (length < 4U || data[0] != 0x54U || data[1] != 0x52U ||
         data[2] != ROBOT_PROTOCOL_VERSION) return;
+
 
     if (data[3] == ROBOT_FRAME_ACK) {
         robot_network_on_server_datagram(data, length);
@@ -937,7 +1039,7 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
             send_server_ack(sock, peer, command.frame_type, command.transaction_id, result);
             return;
         }
-        const downlink_command_t work = {.frame_type = command.frame_type, .l431_command = 0xC9U,
+        const downlink_command_t work = {.frame_type = command.frame_type, .referee_command = 0xC9U,
             .transaction_id = command.transaction_id, .node = command.node,
             .profile = command.profile, .threshold = command.value, .peer = *peer};
         if (xQueueSend(s_downlink_queue, &work, 0) != pdPASS)
@@ -962,15 +1064,15 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         xSemaphoreGive(s_reliable_mutex);
         uint8_t completed;
         if (matched || find_completed_downlink(ROBOT_FRAME_REVIVE_APPROVE, request_tx, &completed))
-            dispatch_l431_command(sock, peer, ROBOT_FRAME_REVIVE_APPROVE, 0xC7U, request_tx, data[5]);
+            dispatch_referee_command(sock, peer, ROBOT_FRAME_REVIVE_APPROVE, 0xC7U, request_tx, data[5]);
         else send_server_ack(sock, peer, ROBOT_FRAME_REVIVE_APPROVE, request_tx, 1U);
         return;
     }
 
     if (data[3] == ROBOT_FRAME_STATUS_REQUEST && length == sizeof(robot_status_request_v2_frame_t)) {
         const robot_status_request_v2_frame_t *request = (const void *)data;
-        if (downlink_targets_this_robot(request->target_robot_id) &&
-            (s_l431_status_seen || CONFIG_ROBOT_TEST_MODE)) send_current_status(sock, peer);
+        if (downlink_targets_this_robot(request->target_robot_id))
+            send_current_status(sock, peer);
         return;
     }
 
@@ -991,8 +1093,8 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         length == sizeof(robot_game_control_v2_frame_t)) {
         const robot_game_control_v2_frame_t *command = (const void *)data;
         if (!downlink_targets_this_robot(command->target_robot_id)) return;
-        const uint8_t l431_command = (command->frame_type == ROBOT_FRAME_GAME_START) ? 0xC1U : 0xC2U;
-        dispatch_l431_command(sock, peer, command->frame_type, l431_command,
+        const uint8_t referee_command = (command->frame_type == ROBOT_FRAME_GAME_START) ? 0xC1U : 0xC2U;
+        dispatch_referee_command(sock, peer, command->frame_type, referee_command,
                               command->transaction_id, 0U);
         return;
     }
@@ -1003,7 +1105,7 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         /* A penalty is always for one explicitly identified robot. */
         if (command->target_robot_id == 0U ||
             !downlink_targets_this_robot(command->target_robot_id)) return;
-        dispatch_l431_command(sock, peer, command->frame_type, 0xC4U,
+        dispatch_referee_command(sock, peer, command->frame_type, 0xC4U,
                               command->transaction_id, 0U);
         return;
     }
@@ -1013,7 +1115,7 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         const robot_force_power_off_v2_frame_t *command = (const void *)data;
         if (command->target_robot_id == 0U ||
             !downlink_targets_this_robot(command->target_robot_id)) return;
-        dispatch_l431_command(sock, peer, command->frame_type, 0U,
+        dispatch_referee_command(sock, peer, command->frame_type, 0U,
                               command->transaction_id, 0U);
         return;
     }
@@ -1023,15 +1125,15 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
         const robot_force_power_on_v2_frame_t *command = (const void *)data;
         if (command->target_robot_id == 0U ||
             !downlink_targets_this_robot(command->target_robot_id)) return;
-        dispatch_l431_command(sock, peer, command->frame_type, 0U,
+        dispatch_referee_command(sock, peer, command->frame_type, 0U,
                               command->transaction_id, 0U);
         return;
     }
 
     if (data[3] == ROBOT_FRAME_SET_HP && length == sizeof(robot_set_hp_v2_frame_t)) {
         const robot_set_hp_v2_frame_t *command = (const void *)data;
-        if (!downlink_targets_this_robot(command->target_robot_id) || command->hp > 300U) return;
-        dispatch_l431_command(sock, peer, command->frame_type, 0xC3U,
+        if (!downlink_targets_this_robot(command->target_robot_id) || command->hp > ROBOT_HP_MAX) return;
+        dispatch_referee_command(sock, peer, command->frame_type, 0xC3U,
                               command->transaction_id, command->hp);
     }
 }
@@ -1042,7 +1144,8 @@ static void service_reliable_events(int sock, const struct sockaddr_in *server)
     xSemaphoreTake(s_reliable_mutex, portMAX_DELAY);
     for (uint8_t index = 0; index < RELIABLE_EVENT_CAPACITY; ++index) {
         reliable_event_t *event = &s_reliable_events[index];
-        if (event->persisted.frame_type == 0U || now < event->next_send_tick) continue;
+        if (event->persisted.frame_type == 0U ||
+            (event->attempts != 0U && (int32_t)(now - event->next_send_tick) < 0)) continue;
         const robot_reliable_event_v2_frame_t frame = {
             .magic = ROBOT_PROTOCOL_MAGIC,
             .version = ROBOT_PROTOCOL_VERSION,
@@ -1057,7 +1160,7 @@ static void service_reliable_events(int sock, const struct sockaddr_in *server)
             memcpy(&request[6], &event->persisted.transaction_id, 4U);
             send_frame(sock, server, request, sizeof(request));
         } else send_frame(sock, server, &frame, sizeof(frame));
-        ++event->attempts;
+        if (event->attempts < UINT8_MAX) ++event->attempts;
         event->next_send_tick = now + pdMS_TO_TICKS(
             event->attempts < 3U ? RELIABLE_RETRY_MS : RELIABLE_RETRY_BACKOFF_MS);
         if (event->attempts == 3U)
@@ -1069,6 +1172,7 @@ static void service_reliable_events(int sock, const struct sockaddr_in *server)
 
 static void robot_send_task(void *arg)
 {
+    (void)arg;
     struct sockaddr_in server = {
         .sin_family = AF_INET,
         .sin_port = htons(CONFIG_ROBOT_SERVER_PORT),
@@ -1101,6 +1205,8 @@ static void robot_send_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 continue;
             }
+            /* New IP/socket must announce immediately, even without L431. */
+            s_device_announce_pending = true;
         }
 
         if (s_device_announce_pending ||
@@ -1168,7 +1274,7 @@ static void robot_send_task(void *arg)
                             if (drops == 1U || (drops % 16U) == 0U)
                                 ESP_LOGW(TAG, "Event retry queue full; %" PRIu32 " frames dropped", drops);
                         }
-                        break;
+                        goto events_done;
                     }
                     break;
                 }
@@ -1176,6 +1282,7 @@ static void robot_send_task(void *arg)
                     break;
                 }
             }
+events_done:
             service_reliable_events(sock, &server);
         }
 
@@ -1184,14 +1291,11 @@ static void robot_send_task(void *arg)
              * so the server can distinguish an ESP32 network heartbeat from
              * a healthy referee chain. */
             send_device_health(sock, &server);
+            send_penalty_status(sock, &server);
         }
 
-        /* Only the existing business state frame needs a real L431 snapshot. */
-        if (!CONFIG_ROBOT_TEST_MODE && !s_l431_status_seen) {
-            vTaskDelayUntil(&last_status_tick, pdMS_TO_TICKS(STATUS_PERIOD_MS));
-            continue;
-        }
-
+        /* ESP32 owns the server connection. Peripheral availability never
+         * gates its status heartbeat or immediate status requests. */
         if (robot_id_snapshot() != 0U) {
             send_current_status(sock, &server);
         }
@@ -1254,23 +1358,34 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
                                int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        esp_wifi_connect();
+        xEventGroupSetBits(s_events, WIFI_STARTED_BIT);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
+        s_wifi_stable = false;
+        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
+        xEventGroupSetBits(s_events, WIFI_STOPPED_BIT);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
-        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT);
-        ESP_LOGW(TAG, "Wi-Fi disconnected; reconnecting");
-        if (!s_wifi_switching) {
-            esp_wifi_connect();
-            if (s_wifi_connection_pending)
-                s_wifi_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(1000U);
-        }
+        const wifi_event_sta_disconnected_t *event = data;
+        s_wifi_stable = false;
+        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
+        xEventGroupSetBits(s_events, WIFI_DISCONNECTED_BIT);
+        ESP_LOGW(TAG, "Wi-Fi disconnected reason=%u", event->reason);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
-        xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
-        if (s_wifi_connection_pending && !s_wifi_profile_unconfigured) {
-            s_wifi_connection_pending = false;
-            ESP_LOGI(TAG, "Wi-Fi target profile connected; target color retained");
-        }
-        ESP_LOGI(TAG, "Wi-Fi connected; robot UDP enabled");
+        xEventGroupSetBits(s_events, WIFI_GOT_IP_BIT);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        s_wifi_stable = false;
+        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
+        ESP_LOGW(TAG, "Wi-Fi lost IP; waiting for DHCP recovery");
     }
+}
+
+static bool wifi_target_connected(const char *ssid)
+{
+    wifi_ap_record_t ap;
+    esp_netif_ip_info_t ip;
+    return (xEventGroupGetBits(s_events) & WIFI_GOT_IP_BIT) &&
+        esp_wifi_sta_get_ap_info(&ap) == ESP_OK &&
+        strncmp((const char *)ap.ssid, ssid, sizeof(ap.ssid)) == 0 &&
+        esp_netif_get_ip_info(s_wifi_netif, &ip) == ESP_OK && ip.ip.addr != 0U;
 }
 
 static void wifi_set_station_config(const char *ssid, const char *password)
@@ -1286,27 +1401,53 @@ static void wifi_set_station_config(const char *ssid, const char *password)
 static void wifi_start(void)
 {
     s_events = xEventGroupCreate();
-    esp_netif_t *sta = esp_netif_create_default_wifi_sta();
-    configASSERT(sta != NULL);
+    s_wifi_netif = esp_netif_create_default_wifi_sta();
+    configASSERT(s_wifi_netif != NULL);
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
+                                               wifi_event_handler, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    s_wifi_profile = 0U;
-    wifi_set_station_config(CONFIG_ROBOT_WIFI_SSID, CONFIG_ROBOT_WIFI_PASSWORD);
+    wifi_set_station_config(CONFIG_ROBOT_CHECKIN_WIFI_SSID, CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD);
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_start());
+}
+
+static bool wifi_switch_station(const char *ssid, const char *password)
+{
+    s_wifi_switching = true;
+    s_wifi_stable = false;
+    xEventGroupClearBits(s_events, WIFI_STOPPED_BIT | WIFI_CONNECTED_BIT);
+    esp_err_t error = esp_wifi_stop();
+    if (error != ESP_OK || !(xEventGroupWaitBits(s_events, WIFI_STOPPED_BIT,
+            pdTRUE, pdFALSE, pdMS_TO_TICKS(2000U)) & WIFI_STOPPED_BIT)) {
+        ESP_LOGE(TAG, "Wi-Fi stop failed or timed out: %s", esp_err_to_name(error));
+        s_wifi_switching = false;
+        return false;
+    }
+    /* STOP is the barrier for the old association's queued events. */
+    xEventGroupClearBits(s_events, WIFI_STARTED_BIT | WIFI_DISCONNECTED_BIT |
+                                  WIFI_GOT_IP_BIT | WIFI_CONNECTED_BIT);
+    wifi_set_station_config(ssid, password);
+    error = esp_wifi_start();
+    s_wifi_switching = false;
+    if (error != ESP_OK) ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(error));
+    /* Configuration was installed; the worker retries a failed start. */
+    return true;
 }
 
 static void wifi_profile_task(void *arg)
 {
-    TickType_t sync_due = 0;
+    bool connecting = false;
+    bool started = false;
     (void)arg;
+    esp_err_t initial = esp_wifi_start();
+    if (initial != ESP_OK) ESP_LOGE(TAG, "Wi-Fi start: %s; worker retries", esp_err_to_name(initial));
     while (true) {
         const char *ssids[] = {CONFIG_ROBOT_WIFI_SSID, CONFIG_ROBOT_GAME2_WIFI_SSID,
                               CONFIG_ROBOT_CHECKIN_WIFI_SSID};
@@ -1315,21 +1456,26 @@ static void wifi_profile_task(void *arg)
             s_wifi_requested = -1;
             if (requested < 3 && ssids[requested][0] != '\0' && requested != s_wifi_profile) {
                 /* Publish the selected color before changing the network. */
+                s_wifi_stable = false;
+                s_wifi_connection_pending = true;
                 status_rgb_set_profile((uint8_t)requested);
                 s_wifi_previous_profile = s_wifi_profile;
-                /* Stop suppresses the disconnect callback's automatic reconnect. */
-                s_wifi_switching = true;
-                ESP_ERROR_CHECK(esp_wifi_stop());
-                xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT);
-                wifi_set_station_config(ssids[requested], CONFIG_ROBOT_WIFI_PASSWORD);
+                const char *password = requested == 2 ? CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD
+                                                      : CONFIG_ROBOT_WIFI_PASSWORD;
+                if (!wifi_switch_station(ssids[requested], password)) {
+                    s_wifi_connection_pending = false;
+                    status_rgb_set_profile(s_wifi_profile);
+                    vTaskDelay(pdMS_TO_TICKS(50U));
+                    continue;
+                }
+                started = false;
+                connecting = false;
                 s_wifi_profile = (uint8_t)requested;
-                s_wifi_l431_synced = -1;
+                s_wifi_profile_unconfigured = false;
                 s_device_announce_pending = true;
                 s_wifi_connection_pending = true;
                 s_wifi_retry_due = xTaskGetTickCount();
                 s_wifi_retry_deadline = s_wifi_retry_due + pdMS_TO_TICKS(10000U);
-                ESP_ERROR_CHECK(esp_wifi_start());
-                s_wifi_switching = false;
                 ESP_LOGI(TAG, "Wi-Fi profile=%u SSID=%s", s_wifi_profile, ssids[requested]);
             } else if (requested == 2 && ssids[2][0] == '\0') {
                 s_wifi_previous_profile = s_wifi_profile;
@@ -1341,15 +1487,45 @@ static void wifi_profile_task(void *arg)
             }
         }
         TickType_t now = xTaskGetTickCount();
+        EventBits_t events = xEventGroupWaitBits(s_events,
+            WIFI_STARTED_BIT | WIFI_DISCONNECTED_BIT, pdTRUE, pdFALSE, 0);
+        if (events & WIFI_STARTED_BIT) {
+            started = true;
+            connecting = false;
+            s_wifi_retry_due = now;
+        }
+        if (events & WIFI_DISCONNECTED_BIT) {
+            connecting = false;
+            s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
+        }
+        if (!started && (int32_t)(now - s_wifi_retry_due) >= 0) {
+            esp_err_t error = esp_wifi_start();
+            s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
+            if (error != ESP_OK)
+                ESP_LOGW(TAG, "Wi-Fi restart: %s", esp_err_to_name(error));
+        }
+        bool connected = wifi_target_connected(ssids[s_wifi_profile]);
+        if (connected && !s_wifi_profile_unconfigured) {
+            if (!s_wifi_stable)
+                ESP_LOGI(TAG, "Wi-Fi ready profile=%u SSID=%s", s_wifi_profile, ssids[s_wifi_profile]);
+            s_wifi_connection_pending = false;
+            s_wifi_stable = true;
+            xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
+        } else {
+            s_wifi_stable = false;
+            xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT);
+        }
+        if (!connected && started && !connecting && !s_wifi_profile_unconfigured &&
+            (int32_t)(now - s_wifi_retry_due) >= 0) {
+            esp_err_t error = esp_wifi_connect();
+            connecting = error == ESP_OK;
+            s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
+            if (error != ESP_OK)
+                ESP_LOGW(TAG, "Wi-Fi connect profile=%u: %s", s_wifi_profile, esp_err_to_name(error));
+        }
         if (s_wifi_connection_pending) {
-            if (!s_wifi_profile_unconfigured &&
-                (int32_t)(now - s_wifi_retry_due) >= 0 &&
-                !(xEventGroupGetBits(s_events) & WIFI_CONNECTED_BIT)) {
-                (void)esp_wifi_connect();
-                s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
-            }
             const bool target_not_connected = s_wifi_profile_unconfigured ||
-                !(xEventGroupGetBits(s_events) & WIFI_CONNECTED_BIT);
+                !wifi_target_connected(ssids[s_wifi_profile]);
             if ((int32_t)(now - s_wifi_retry_deadline) >= 0 && target_not_connected) {
                 const uint8_t fallback = s_wifi_previous_profile;
                 if (s_wifi_profile_unconfigured)
@@ -1359,34 +1535,29 @@ static void wifi_profile_task(void *arg)
                     ESP_LOGW(TAG, "Wi-Fi profile=%u failed for 10s; reverting to profile=%u",
                              s_wifi_profile, fallback);
                 s_wifi_connection_pending = false;
+                const bool unconfigured = s_wifi_profile_unconfigured;
                 s_wifi_profile_unconfigured = false;
-                if (ssids[s_wifi_profile][0] == '\0') {
+                if (unconfigured) {
                     status_rgb_set_profile(fallback);
                     s_wifi_profile = fallback;
-                    s_wifi_l431_synced = -1;
                     s_device_announce_pending = true;
                     continue;
                 }
-                s_wifi_switching = true;
-                ESP_ERROR_CHECK(esp_wifi_stop());
-                xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT);
-                wifi_set_station_config(ssids[fallback], CONFIG_ROBOT_WIFI_PASSWORD);
-                s_wifi_profile = fallback;
-                s_wifi_l431_synced = -1;
-                s_device_announce_pending = true;
                 status_rgb_set_profile(fallback);
-                ESP_ERROR_CHECK(esp_wifi_start());
-                s_wifi_switching = false;
+                const char *password = fallback == 2 ? CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD
+                                                     : CONFIG_ROBOT_WIFI_PASSWORD;
+                if (!wifi_switch_station(ssids[fallback], password)) {
+                    s_wifi_connection_pending = true;
+                    s_wifi_retry_deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1000U);
+                    status_rgb_set_profile(s_wifi_profile);
+                    continue;
+                }
+                started = false;
+                connecting = false;
+                s_wifi_profile = fallback;
+                s_device_announce_pending = true;
             }
         }
-        if (s_l431_status_seen && (int32_t)(now - sync_due) >= 0) {
-            /* Shared worker serializes UART commands and ACK consumption. */
-            downlink_command_t work = {.frame_type = 0, .l431_command = 0xC8U,
-                .hp = s_wifi_profile, .transaction_id = esp_random()};
-            (void)xQueueSend(s_downlink_queue, &work, 0);
-            sync_due = now + pdMS_TO_TICKS(s_wifi_l431_synced == s_wifi_profile ? 5000 : 1000);
-        }
-        if (!s_l431_status_seen) s_wifi_l431_synced = -1;
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
@@ -1434,6 +1605,7 @@ static void wifi_gesture(uint8_t dpad, bool fresh, bool controller_safe)
     }
     if (selecting && commit_armed && (int32_t)(now - commit_due) >= 0) {
         s_status_rgb_profile = down_mod;
+        s_wifi_stable = false;
         s_wifi_requested = down_mod;
         s_wifi_selecting = false;
         up_count = 0U;
@@ -1458,7 +1630,7 @@ static void wifi_gesture(uint8_t dpad, bool fresh, bool controller_safe)
     previous = dpad;
 }
 
-static void uart_start(uart_port_t uart_num, int tx_gpio, int rx_gpio, int baud_rate)
+static bool uart_start(uart_port_t uart_num, int tx_gpio, int rx_gpio, int baud_rate)
 {
     const uart_config_t config = {
         .baud_rate = baud_rate,
@@ -1469,10 +1641,12 @@ static void uart_start(uart_port_t uart_num, int tx_gpio, int rx_gpio, int baud_
         .source_clk = UART_SCLK_DEFAULT,
     };
 
-    ESP_ERROR_CHECK(uart_driver_install(uart_num, UART_RX_BUFFER_SIZE, 0, 0, NULL, 0));
-    ESP_ERROR_CHECK(uart_param_config(uart_num, &config));
-    ESP_ERROR_CHECK(uart_set_pin(uart_num, tx_gpio, rx_gpio,
-                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
+    esp_err_t error = uart_driver_install(uart_num, UART_RX_BUFFER_SIZE, 0, 0, NULL, 0);
+    if (error == ESP_OK) error = uart_param_config(uart_num, &config);
+    if (error == ESP_OK) error = uart_set_pin(uart_num, tx_gpio, rx_gpio,
+                                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    if (error != ESP_OK) ESP_LOGE(TAG, "Controller UART unavailable: %s; network/CAN continue", esp_err_to_name(error));
+    return error == ESP_OK;
 }
 
 typedef struct __attribute__((packed)) {
@@ -1511,16 +1685,14 @@ static void controller_uart_task(void *arg)
     TickType_t last = xTaskGetTickCount();
     controller_motion_t motion = {.last_active_ms = (uint32_t)(last * portTICK_PERIOD_MS)};
     (void)arg;
+    const bool watched = watch_current_task();
     while (true) {
         uint8_t report[16] = {0}; uint32_t age_ms = UINT32_MAX; bool connected = false;
         const bool report_fresh = xbox_ble_get_latest_report(report, &connected, &age_ms) && age_ms <= 100U;
         wifi_gesture(report[12], report_fresh, controller_selection_safe(report));
-        /* Keep 100 Hz framing/sequence alive for the chassis parser.  The
-         * only L431-derived lockout is death; preparation, link loss,
-         * shooting permission, and physical power state do not disable input.
-         * Server soft-power lockout is independent of the death state. */
-        const bool control_allowed = report_fresh && !s_controller_death_blocked &&
-                                     !s_controller_soft_power_off;
+        /* 赛事规则R26：END后零控制量，仍保持100Hz有效帧；START解除。
+         * 上电准备和从设备离线不因此阻断手柄或联网。 */
+        const bool control_allowed = report_fresh && !s_controller_death_blocked && !s_controller_match_ended && !s_comm_test_active;
         s_motion = controller_motion_update(&motion,
             (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS), report_fresh,
             connected, control_allowed, xbox_axis_to_i8(read_u16le(&report[0])),
@@ -1540,43 +1712,35 @@ static void controller_uart_task(void *arg)
         }
         frame.crc8 = crc8_atm((const uint8_t *)&frame, sizeof(frame) - 1U);
         (void)uart_write_bytes(UART_NUM_0, &frame, sizeof(frame));
+        if (watched) (void)esp_task_wdt_reset();
         vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
     }
 }
 
-static void motion_link_task(void *arg)
+static bool uart_reservation_start(void)
 {
-    uint8_t previous = 0xFFU, sequence = 0U;
-    TickType_t sent_at = xTaskGetTickCount() - pdMS_TO_TICKS(250U);
-    (void)arg;
-    while (true) {
-        const uint8_t motion = s_motion;
-        const TickType_t now = xTaskGetTickCount();
-        if (motion != previous || now - sent_at >= pdMS_TO_TICKS(250U)) {
-            uint8_t frame[5] = {0xCAU, 0xACU, motion, sequence++};
-            frame[4] = l431_link_crc8(frame, 4U);
-            if (l431_uart_write(frame, sizeof(frame)) == sizeof(frame)) {
-                previous = motion; sent_at = now;
-            }
-        }
-        vTaskDelay(pdMS_TO_TICKS(10U));
-    }
-}
-
-static void uart_reservation_start(void)
-{
-    uart_start(UART_NUM_0, CONTROLLER_UART_TX_GPIO, CONTROLLER_UART_RX_GPIO,
+    bool ready = uart_start(UART_NUM_0, CONTROLLER_UART_TX_GPIO, CONTROLLER_UART_RX_GPIO,
                CONFIG_ROBOT_REFEREE_UART_BAUD);
-    uart_start(UART_NUM_1, L431_UART_TX_GPIO, L431_UART_RX_GPIO,
-               CONFIG_ROBOT_RESERVED_UART_BAUD);
-    ESP_LOGI(TAG, "UART0 controller: TX=%d RX=%d; UART1 L431PM: TX=%d RX=%d",
-             CONTROLLER_UART_TX_GPIO, CONTROLLER_UART_RX_GPIO,
-             L431_UART_TX_GPIO, L431_UART_RX_GPIO);
+    ESP_LOGI(TAG, "UART0 controller TX=%d RX=%d; CAN TX=15 RX=16",
+             CONTROLLER_UART_TX_GPIO, CONTROLLER_UART_RX_GPIO);
+    return ready;
 }
 
 void app_main(void)
 {
-    ESP_ERROR_CHECK(nvs_flash_init());
+    const esp_reset_reason_t reset_reason = esp_reset_reason();
+    s_fault_led_active = fault_led_for_reset(reset_reason);
+    s_status_rgb_mutex = xSemaphoreCreateMutex();
+    configASSERT(s_status_rgb_mutex != NULL);
+    status_rgb_init();
+    status_rgb_set_profile(s_wifi_profile);
+    xTaskCreate(status_rgb_task, "status_rgb", 2048, NULL, 2, NULL);
+    if (s_fault_led_active) ESP_LOGE(TAG, "Previous boot fault: reset reason=%d", (int)reset_reason);
+
+    esp_err_t storage = nvs_flash_init();
+    if (storage != ESP_OK)
+        ESP_LOGE(TAG, "NVS unavailable: %s; RAM business/network continue, persistence cannot be guaranteed",
+                 esp_err_to_name(storage));
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
@@ -1584,37 +1748,40 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_read_mac(s_device_mac, ESP_MAC_WIFI_STA));
 
     s_status_mutex = xSemaphoreCreateMutex();
-    s_status_rgb_mutex = xSemaphoreCreateMutex();
-    s_l431_tx_mutex = xSemaphoreCreateMutex();
+    s_referee_mutex = xSemaphoreCreateMutex();
     s_event_queue = xQueueCreate(EVENT_QUEUE_LENGTH, sizeof(pending_event_t));
-    s_l431_ack_queue = xQueueCreate(4, sizeof(l431_ack_t));
     s_downlink_queue = xQueueCreate(4, sizeof(downlink_command_t));
     s_reliable_mutex = xSemaphoreCreateMutex();
     s_completed_mutex = xSemaphoreCreateMutex();
     s_identity_mutex = xSemaphoreCreateMutex();
-    configASSERT(s_status_mutex != NULL && s_status_rgb_mutex != NULL && s_l431_tx_mutex != NULL && s_event_queue != NULL &&
-                 s_l431_ack_queue != NULL && s_downlink_queue != NULL &&
+    configASSERT(s_status_mutex != NULL && s_referee_mutex != NULL && s_event_queue != NULL &&
+                 s_downlink_queue != NULL &&
                  s_reliable_mutex != NULL && s_completed_mutex != NULL &&
                  s_identity_mutex != NULL);
 
-    uart_reservation_start();
-    status_rgb_init();
-    l431_link_init(&(l431_link_callbacks_t){
-        .on_status = l431_on_status,
-        .on_event = l431_on_event,
-        .on_ack = l431_on_ack,
-        .on_threshold = l431_on_threshold,
+    board_button_init();
+    bool uart_ready = uart_reservation_start();
+    APP_RefereeCan_Init();
+    RefereeMatch_Init(&(l431_link_callbacks_t){
+        .on_status = referee_on_status,
+        .on_event = referee_on_event,
+        .on_threshold = referee_on_threshold,
     });
+    RefereeMatch_PowerOn((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    s_local_match_active = true;
+    robot_network_set_status(ROBOT_HP_MAX, true, true);
+    ESP_LOGW(TAG, "Match starts at power-on; emergency=%u; START interval=%u ms",
+             (unsigned)REFEREE_EMERGENCY_MODE,
+             REFEREE_EMERGENCY_MODE ? (unsigned)REFEREE_START_INTERVAL_MS : 0U);
 #if !CONFIG_ROBOT_TEST_MODE
-    xTaskCreate(l431_uart_task, "l431_uart", 3072, NULL, 5, NULL);
-    xTaskCreate(l431_link_monitor_task, "l431_link_mon", 2048, NULL, 4, NULL);
+    CommSelftest_Init();
+    (void)BSP_Can_Init();
+    xTaskCreate(referee_can_task, "referee_can", 6144, NULL, 5, NULL);
 #endif
-    xbox_ble_start();
+    if (uart_ready) xTaskCreate(controller_uart_task, "controller_uart", 2048, NULL, 5, NULL);
+    /* Local CAN/button/LED/control paths run before Wi-Fi initialization. */
     wifi_start();
-    status_rgb_set_profile(s_wifi_profile);
-    xTaskCreate(status_rgb_task, "status_rgb", 2048, NULL, 2, NULL);
-    xTaskCreate(controller_uart_task, "controller_uart", 2048, NULL, 5, NULL);
-    xTaskCreate(motion_link_task, "motion_link", 2048, NULL, 4, NULL);
+    xbox_ble_start();
     xTaskCreate(wifi_profile_task, "wifi_profile", 3072, NULL, 4, NULL);
     xTaskCreate(robot_send_task, "robot_udp", 3072, NULL, 4, NULL);
     xTaskCreate(robot_receive_task, "robot_udp_rx", 3072, NULL, 4, NULL);

@@ -1,5 +1,6 @@
 # ESP-IDF / CMake generated output
 /build/
+/build_emergency/
 /managed_components/
 /sdkconfig
 /sdkconfig.old

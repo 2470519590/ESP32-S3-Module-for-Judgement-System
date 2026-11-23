@@ -1,0 +1,8 @@
+#pragma once
+/* 电管比赛配置集中在ESP；通过现有322/323写入并读回确认，L431不新增协议。
+ * 这些参数均可重复设置；能量03、清故障05和开关04不进入配置重同步。 */
+#define REFEREE_CHASSIS_CURRENT_MA 6000U
+#define REFEREE_OTHER_CURRENT_MA   6000U
+#define REFEREE_CHASSIS_POWER_CONTROL 1U
+#define REFEREE_OTHER_POWER_CONTROL   0U
+#define REFEREE_INITIAL_POWER_MW 25000U

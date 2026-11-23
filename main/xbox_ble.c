@@ -1,4 +1,5 @@
 #include "xbox_ble.h"
+#include "controller_selection.h"
 
 #include <stdbool.h>
 #include <stdarg.h>
@@ -13,6 +14,7 @@
 #include "host/ble_gap.h"
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
+#include "host/ble_store.h"
 #include "host/ble_uuid.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
@@ -32,11 +34,22 @@ void ble_store_config_init(void);
 
 static const char *TAG = "xbox_ble";
 
-/* Native NimBLE stores BLE addresses least-significant byte first.  A fresh
- * ESP32 has no target until the server persists an explicit assignment. */
-static uint8_t s_xbox_address[6];
-static bool s_target_assigned;
-static bool s_host_synced;
+extern const char controller_whitelist_start[] asm("_binary_controller_whitelist_start");
+extern const char controller_whitelist_end[] asm("_binary_controller_whitelist_end");
+
+typedef enum {
+    XBOX_WAIT_SYNC, XBOX_RETRY, XBOX_SCANNING, XBOX_CONNECTING,
+    XBOX_PAIRING, XBOX_DISCOVERING, XBOX_READY, XBOX_DISCONNECTING,
+} xbox_state_t;
+/* Selection and BLE operations belong to the NimBLE host event queue. */
+static xbox_state_t s_state = XBOX_WAIT_SYNC;
+static struct ble_npl_callout s_state_timer;
+static controller_candidate_t s_candidates[CONTROLLER_LIST_MAX];
+static ble_addr_t s_candidate_addresses[CONTROLLER_LIST_MAX];
+static size_t s_candidate_count;
+static int s_selected = -1;
+static uint8_t s_connected_address[6];
+static uint8_t s_subscription_count;
 
 static uint8_t s_own_addr_type;
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
@@ -57,6 +70,25 @@ static portMUX_TYPE s_report_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static int xbox_gap_event(struct ble_gap_event *event, void *arg);
 static void xbox_subscribe_next_characteristic(void);
+static void xbox_retry(void);
+
+static void xbox_arm_timer(uint32_t ms)
+{
+    ble_npl_callout_reset(&s_state_timer, ble_npl_time_ms_to_ticks32(ms));
+}
+
+static void xbox_fail_peer(void)
+{
+    if (s_selected >= 0)
+        s_candidates[s_selected].retry_after_us = esp_timer_get_time() + CONTROLLER_COOLDOWN_US;
+    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE) {
+        s_state = XBOX_DISCONNECTING;
+        (void)ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        xbox_arm_timer(1000U);
+    } else {
+        xbox_retry();
+    }
+}
 
 /* Temporary bring-up trace on UART0.  Binary receiver can always resync at
  * AA 55; these short lines make BLE pairing / HID discovery observable. */
@@ -80,7 +112,8 @@ static void xbox_trace(const char *format, ...)
 
 static void xbox_scan(void)
 {
-    if (!s_target_assigned) return;
+    if (!s_candidate_count) return;
+    controller_scan_reset(s_candidates, s_candidate_count);
     const struct ble_gap_disc_params params = {
         .itvl = 0x0060,
         .window = 0x0060,
@@ -89,14 +122,30 @@ static void xbox_scan(void)
         .passive = 0,
         .filter_duplicates = 0,
     };
-    const int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params,
+    s_state = XBOX_SCANNING;
+    const int rc = ble_gap_disc(s_own_addr_type, CONTROLLER_SCAN_MS, &params,
                                 xbox_gap_event, NULL);
     if (rc != 0 && rc != BLE_HS_EALREADY) {
         ESP_LOGW(TAG, "BLE scan failed: rc=%d", rc);
         xbox_trace("xbox:scan-fail %d", rc);
+        xbox_retry();
     } else if (rc == 0) {
         xbox_trace("xbox:scanning");
     }
+}
+
+static void xbox_retry(void)
+{
+    s_state = XBOX_RETRY;
+    xbox_arm_timer(CONTROLLER_RETRY_MS);
+}
+
+static void xbox_state_timeout(struct ble_npl_event *event)
+{
+    (void)event;
+    if (s_state == XBOX_RETRY) xbox_scan();
+    else if (s_state == XBOX_PAIRING || s_state == XBOX_DISCOVERING ||
+             s_state == XBOX_DISCONNECTING) xbox_fail_peer();
 }
 
 static int xbox_cccd_written(uint16_t conn_handle,
@@ -106,7 +155,10 @@ static int xbox_cccd_written(uint16_t conn_handle,
     (void)conn_handle;
     (void)attr;
     (void)arg;
+    if (conn_handle != s_conn_handle ||
+        (s_state != XBOX_DISCOVERING && s_state != XBOX_READY)) return 0;
     if (error->status == 0) {
+        ++s_subscription_count;
         ESP_LOGI(TAG, "Xbox HID notifications enabled");
         xbox_trace("xbox:subscribed %u", s_notify_characteristics[s_notify_characteristic_index].value_handle);
     } else {
@@ -125,6 +177,8 @@ static int xbox_dsc_discovered(uint16_t conn_handle,
 {
     (void)chr_val_handle;
     (void)arg;
+    if (conn_handle != s_conn_handle ||
+        (s_state != XBOX_DISCOVERING && s_state != XBOX_READY)) return 0;
     if (error->status == 0) {
         if (ble_uuid_u16(&dsc->uuid.u) == BLE_CCCD_UUID) {
             s_notify_characteristics[s_notify_characteristic_index].cccd_handle = dsc->handle;
@@ -163,6 +217,7 @@ static int xbox_chr_discovered(uint16_t conn_handle,
                                const struct ble_gatt_chr *chr, void *arg)
 {
     (void)arg;
+    if (conn_handle != s_conn_handle || s_state != XBOX_DISCOVERING) return 0;
     if (error->status == 0) {
         if (s_notify_characteristic_count > 0) {
             s_notify_characteristics[s_notify_characteristic_count - 1U].descriptor_end_handle =
@@ -191,6 +246,7 @@ static int xbox_chr_discovered(uint16_t conn_handle,
 
 static void xbox_subscribe_next_characteristic(void)
 {
+    if (s_state != XBOX_DISCOVERING && s_state != XBOX_READY) return;
     while (s_notify_characteristic_index < s_notify_characteristic_count) {
         xbox_notify_characteristic_t *entry =
             &s_notify_characteristics[s_notify_characteristic_index];
@@ -205,6 +261,7 @@ static void xbox_subscribe_next_characteristic(void)
         s_notify_characteristic_index++;
     }
     xbox_trace("xbox:all-subscribed");
+    if (!s_subscription_count) xbox_fail_peer();
 }
 
 static int xbox_svc_discovered(uint16_t conn_handle,
@@ -212,6 +269,7 @@ static int xbox_svc_discovered(uint16_t conn_handle,
                                const struct ble_gatt_svc *svc, void *arg)
 {
     (void)arg;
+    if (conn_handle != s_conn_handle || s_state != XBOX_DISCOVERING) return 0;
     if (error->status == 0) {
         s_hid_service_start = svc->start_handle;
         s_hid_service_end = svc->end_handle;
@@ -251,13 +309,13 @@ static void xbox_discover_hid(uint16_t conn_handle)
 
 static void xbox_connect(const ble_addr_t *peer_address)
 {
-    (void)ble_gap_disc_cancel();
-    const int rc = ble_gap_connect(s_own_addr_type, peer_address, 30000, NULL,
+    s_state = XBOX_CONNECTING;
+    const int rc = ble_gap_connect(s_own_addr_type, peer_address, 5000, NULL,
                                    xbox_gap_event, NULL);
     if (rc != 0) {
         ESP_LOGW(TAG, "Xbox connection start failed: %d", rc);
         xbox_trace("xbox:connect-start-fail %d", rc);
-        xbox_scan();
+        xbox_fail_peer();
     }
 }
 
@@ -266,11 +324,31 @@ static int xbox_gap_event(struct ble_gap_event *event, void *arg)
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_DISC:
-        if (s_target_assigned &&
-            memcmp(event->disc.addr.val, s_xbox_address, sizeof(s_xbox_address)) == 0) {
-            ESP_LOGI(TAG, "Xbox controller found; connecting");
-            xbox_trace("xbox:found");
-            xbox_connect(&event->disc.addr);
+        if (s_state != XBOX_SCANNING) return 0;
+        if (event->disc.event_type != BLE_HCI_ADV_RPT_EVTYPE_ADV_IND &&
+            event->disc.event_type != BLE_HCI_ADV_RPT_EVTYPE_DIR_IND) return 0;
+        for (size_t i = 0; i < s_candidate_count; ++i) {
+            uint8_t address[6];
+            for (unsigned j = 0; j < 6U; ++j) address[j] = event->disc.addr.val[5U - j];
+            if (!controller_address_equal(address, s_candidates[i].address)) continue;
+            controller_observe(&s_candidates[i], event->disc.rssi);
+            s_candidate_addresses[i] = event->disc.addr;
+            break;
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (s_state != XBOX_SCANNING) return 0;
+        s_selected = controller_choose(s_candidates, s_candidate_count, esp_timer_get_time());
+        if (s_selected < 0) {
+            xbox_retry();
+        } else {
+            const controller_candidate_t *peer = &s_candidates[s_selected];
+            ESP_LOGI(TAG, "Selected %02X:%02X:%02X:%02X:%02X:%02X mean RSSI=%ld (%u samples)",
+                     peer->address[0], peer->address[1], peer->address[2],
+                     peer->address[3], peer->address[4], peer->address[5],
+                     (long)(peer->rssi_sum / peer->samples), (unsigned)peer->samples);
+            xbox_connect(&s_candidate_addresses[s_selected]);
         }
         return 0;
 
@@ -278,33 +356,54 @@ static int xbox_gap_event(struct ble_gap_event *event, void *arg)
         if (event->connect.status != 0) {
             ESP_LOGW(TAG, "Xbox connection failed: %d", event->connect.status);
             xbox_trace("xbox:connect-fail %d", event->connect.status);
-            xbox_scan();
+            xbox_fail_peer();
             return 0;
         }
+        portENTER_CRITICAL(&s_report_lock);
         s_conn_handle = event->connect.conn_handle;
+        memcpy(s_connected_address, s_candidates[s_selected].address, 6U);
+        s_have_report = false;
+        portEXIT_CRITICAL(&s_report_lock);
+        s_subscription_count = 0U;
+        s_state = XBOX_PAIRING;
+        xbox_arm_timer(10000U);
         ESP_LOGI(TAG, "Xbox connected; pairing");
         xbox_trace("xbox:connected");
         if (ble_gap_security_initiate(s_conn_handle) != 0) {
             ESP_LOGW(TAG, "Xbox pairing could not start");
             xbox_trace("xbox:pair-start-fail");
-            (void)ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            xbox_fail_peer();
         }
         return 0;
 
     case BLE_GAP_EVENT_ENC_CHANGE:
+        if (s_state != XBOX_PAIRING) return 0;
         if (event->enc_change.status == 0) {
+            s_state = XBOX_DISCOVERING;
+            xbox_arm_timer(10000U);
             ESP_LOGI(TAG, "Xbox encrypted; finding HID input report");
             xbox_trace("xbox:encrypted");
             xbox_discover_hid(event->enc_change.conn_handle);
         } else {
             ESP_LOGW(TAG, "Xbox pairing/encryption failed: %d", event->enc_change.status);
             xbox_trace("xbox:encrypt-fail %d", event->enc_change.status);
+            xbox_fail_peer();
         }
         return 0;
 
     case BLE_GAP_EVENT_NOTIFY_RX: {
         const uint16_t length = OS_MBUF_PKTLEN(event->notify_rx.om);
-        if (length == XBOX_REPORT_SIZE) {
+        bool input_handle = false;
+        for (uint8_t i = 0; i < s_notify_characteristic_count; ++i)
+            input_handle |= event->notify_rx.attr_handle == s_notify_characteristics[i].value_handle;
+        if (event->notify_rx.conn_handle == s_conn_handle && input_handle &&
+            (s_state == XBOX_DISCOVERING || s_state == XBOX_READY) &&
+            length == XBOX_REPORT_SIZE) {
+            if (s_state != XBOX_READY) {
+                s_state = XBOX_READY;
+                ble_npl_callout_stop(&s_state_timer);
+                ESP_LOGI(TAG, "Controller ready; peer locked until disconnect");
+            }
             bool first_report;
             portENTER_CRITICAL(&s_report_lock);
             first_report = !s_have_report;
@@ -322,14 +421,26 @@ static int xbox_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGW(TAG, "Xbox disconnected: reason=%d", event->disconnect.reason);
         xbox_trace("xbox:disconnect %d", event->disconnect.reason);
+        if (s_state != XBOX_READY && s_selected >= 0)
+            s_candidates[s_selected].retry_after_us = esp_timer_get_time() + CONTROLLER_COOLDOWN_US;
+        ble_npl_callout_stop(&s_state_timer);
+        portENTER_CRITICAL(&s_report_lock);
         s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
-        s_notify_characteristic_count = 0;
+        memset(s_connected_address, 0, sizeof(s_connected_address));
         s_have_report = false;
-        xbox_scan();
+        s_report_time_us = 0;
+        portEXIT_CRITICAL(&s_report_lock);
+        s_notify_characteristic_count = 0;
+        xbox_retry();
         return 0;
 
-    case BLE_GAP_EVENT_REPEAT_PAIRING:
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+        struct ble_gap_conn_desc desc;
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) != 0 ||
+            ble_store_util_delete_peer(&desc.peer_id_addr) != 0)
+            return BLE_GAP_REPEAT_PAIRING_IGNORE;
         return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
 
     default:
         return 0;
@@ -344,8 +455,22 @@ static void xbox_on_sync(void)
         xbox_trace("xbox:addr-fail %d", rc);
         return;
     }
-    s_host_synced = true;
     xbox_scan();
+}
+
+static void xbox_on_reset(int reason)
+{
+    ESP_LOGW(TAG, "BLE host reset: %d", reason);
+    ble_npl_callout_stop(&s_state_timer);
+    s_state = XBOX_WAIT_SYNC;
+    s_selected = -1;
+    s_notify_characteristic_count = 0;
+    portENTER_CRITICAL(&s_report_lock);
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    memset(s_connected_address, 0, sizeof(s_connected_address));
+    s_have_report = false;
+    s_report_time_us = 0;
+    portEXIT_CRITICAL(&s_report_lock);
 }
 
 static void xbox_host_task(void *param)
@@ -374,42 +499,36 @@ bool xbox_ble_get_latest_report(uint8_t report[16], bool *connected,
 
 void xbox_ble_start(void)
 {
-    ESP_ERROR_CHECK(nimble_port_init());
+    s_candidate_count = controller_load_list(controller_whitelist_start,
+        (size_t)(controller_whitelist_end - controller_whitelist_start) - 1U,
+        s_candidates, CONTROLLER_LIST_MAX);
+    if (!s_candidate_count || s_candidate_count == SIZE_MAX) {
+        s_candidate_count = 0;
+        ESP_LOGE(TAG, "Invalid or empty controller whitelist; BLE disabled");
+        return;
+    }
+    esp_err_t error = nimble_port_init();
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "BLE init failed: %s; Wi-Fi/CAN continue", esp_err_to_name(error));
+        return;
+    }
+    ble_npl_callout_init(&s_state_timer, nimble_port_get_dflt_eventq(), xbox_state_timeout, NULL);
     ble_hs_cfg.sync_cb = xbox_on_sync;
+    ble_hs_cfg.reset_cb = xbox_on_reset;
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_bonding = 1;
     ble_hs_cfg.sm_mitm = 0;
     ble_hs_cfg.sm_sc = 1;
     ble_store_config_init();
     nimble_port_freertos_init(xbox_host_task);
-    xbox_trace("xbox:start awaiting-assignment");
-    ESP_LOGI(TAG, "Xbox BLE enabled; awaiting server controller assignment");
+    ESP_LOGI(TAG, "Xbox BLE enabled; %u whitelisted controllers", (unsigned)s_candidate_count);
 }
 
-bool xbox_ble_set_target_address(const uint8_t address[6])
-{
-    if (address == NULL) return false;
-    bool all_zero = true;
-    for (uint8_t index = 0; index < 6U; ++index)
-        if (address[index] != 0U) all_zero = false;
-    if (all_zero) return false;
-    for (uint8_t index = 0; index < 6U; ++index)
-        s_xbox_address[5U - index] = address[index];
-    s_target_assigned = true;
-    if (s_conn_handle != BLE_HS_CONN_HANDLE_NONE)
-        (void)ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-    else if (s_host_synced)
-        xbox_scan();
-    return true;
-}
-
-void xbox_ble_get_target_address(uint8_t address[6])
+void xbox_ble_get_connected_address(uint8_t address[6])
 {
     if (address == NULL) return;
-    if (!s_target_assigned) {
-        memset(address, 0, 6U);
-        return;
-    }
-    for (uint8_t index = 0U; index < 6U; ++index)
-        address[index] = s_xbox_address[5U - index];
+    portENTER_CRITICAL(&s_report_lock);
+    memcpy(address, s_connected_address, 6U);
+    portEXIT_CRITICAL(&s_report_lock);
 }

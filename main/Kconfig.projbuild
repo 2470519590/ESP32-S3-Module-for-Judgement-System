@@ -5,12 +5,12 @@ config ROBOT_WIFI_SSID
     default "GAME_1"
 
 config ROBOT_WIFI_PASSWORD
-    string "Wi-Fi password"
+    string "Wi-Fi profiles 1 and 2 password"
     default "12345678"
 
 config ROBOT_SERVER_IP
     string "Server IPv4"
-    default "192.168.1.3"
+    default "10.154.226.216"
 
 config ROBOT_SERVER_PORT
     int "Server UDP port"
@@ -48,6 +48,10 @@ config ROBOT_GAME2_WIFI_SSID
 
 config ROBOT_CHECKIN_WIFI_SSID
     string "Wi-Fi profile 3 SSID"
-    default "CHECKIN"
+    default "evil rats crazily squeak"
+
+config ROBOT_CHECKIN_WIFI_PASSWORD
+    string "Wi-Fi profile 3 password"
+    default "66666666"
 
 endmenu

@@ -1,12 +1,14 @@
 """Formal V2 robot server CLI for the current Wi-Fi integration.
 
-The ESP32 must be in real-data mode: status and events come from L431PM.
+The ESP32 CAN master owns match state and reports its actual BLE controller.
 The Wi-Fi is temporary test infrastructure; the protocol and CLI are V2.
 """
 from __future__ import annotations
 
 import asyncio
 import argparse
+import json
+from pathlib import Path
 import secrets
 import shlex
 import socket
@@ -90,6 +92,9 @@ def decode(data: bytes) -> str:
             return f"V1 EVENT type={frame_type} robot={robot} team={team}"
 
     if version == V2:
+        if frame_type == 0x10 and len(data) == 12:
+            _, _, _, robot, damage, outputs, pending, result = struct.unpack("<HBBBIBBB", data)
+            return f"V2 PENALTY robot={robot} overheat_damage={damage} outputs={outputs:02b} pending={pending} result={result}"
         if frame_type == FRAME_MOTION and len(data) == 7:
             _, _, _, robot, motion, sequence = struct.unpack("<HBBBBB", data)
             return f"V2 MOTION robot={robot} {MOTION_NAMES.get(motion, 'INVALID')} seq={sequence}"
@@ -111,6 +116,14 @@ def decode(data: bytes) -> str:
             _, _, _, robot, hp, heat, power, alive, shoot, power_on = struct.unpack("<HBBBHHHBBB", data)
             return (f"V2 STATUS robot={robot} hp={hp} heat={heat} power={power}W "
                     f"alive={alive} shoot={shoot} power={'ON' if power_on else 'OFF'}")
+        if frame_type == 0x11 and len(data) == 9:
+            _, _, _, robot, emergency, actual, pending, failed = struct.unpack("<HBBBBBBB", data)
+            return (f"V2 MODE robot={robot} emergency={emergency} l431_emergency={actual} "
+                    f"config_pending=0x{pending:02X} config_failed=0x{failed:02X}")
+        if frame_type == 0x12 and len(data)==10:
+            robot,active,result,seen,missing,runs=data[4:]
+            return (f"V2 SELFTEST robot={robot} active={active} result={result} "
+                    f"seen=0x{seen:02X} missing=0x{missing:02X} runs={runs}")
         if frame_type == FRAME_DEVICE_HEALTH and len(data) == 6:
             _, _, _, robot, online = struct.unpack("<HBBBB", data)
             return (f"V2 HEALTH robot={robot} l431={'ON' if online & 0x01 else 'OFF'} "
@@ -118,7 +131,8 @@ def decode(data: bytes) -> str:
                     f"armor=[{' '.join('ON' if online & (1 << (node + 2)) else 'OFF' for node in range(4))}]")
         if frame_type == FRAME_ACK and len(data) == 10:
             _, _, _, acked_type, transaction_id, result = struct.unpack("<HBBBIB", data)
-            return f"V2 ACK type=0x{acked_type:02X} tx={transaction_id} result={result}"
+            return (f"V2 ACK type=0x{acked_type:02X} tx={transaction_id} result={result}"
+                    + (" IGNORED(mode/START interval/selftest)" if result == 3 else ""))
         if frame_type in {FRAME_DEATH, FRAME_REVIVE} and len(data) == 9:
             _, _, _, robot, transaction_id = struct.unpack("<HBBBI", data)
             return f"V2 EVENT type={frame_type} robot={robot} tx={transaction_id}"
@@ -183,6 +197,10 @@ class CliServer:
     window_bad: int = 0
     event_counts: dict[int, int] = field(default_factory=dict)
     last_status: dict[int, tuple[int, int, int, int, int, int]] = field(default_factory=dict)
+    last_penalty: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    last_mode: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    last_selftest: dict[int, tuple[int, int, int, int, int]] = field(default_factory=dict)
+    penalty_log: Path | None = None
     last_health: dict[int, int] = field(default_factory=dict)
     last_event: str = "-"
     ui_message: Callable[[str], None] | None = None
@@ -355,6 +373,32 @@ class CliServer:
                     self.robot_peers[robot] = peer[0]
                     self.window_status += 1
                     self.record_robot_packet(robot, frame_type, now)
+                elif frame_type == 0x10 and len(data) == 12:
+                    _, _, _, robot, damage, outputs, pending, result = struct.unpack("<HBBBIBBB", data)
+                    previous = self.last_penalty.get(robot)
+                    # Cumulative snapshot: never subtract HP again on the server.
+                    if self.penalty_log is not None and (previous is None or previous[0] != damage):
+                        record = dict(received_at=now_epoch, robot=robot, peer=peer[0],
+                                      overheat_damage=damage,
+                                      previous_damage=None if previous is None else previous[0],
+                                      outputs=outputs, pending=pending, result=result)
+                        try:
+                            with self.penalty_log.open("a", encoding="utf-8") as stream:
+                                stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+                        except OSError as exc:
+                            self.output(f"Penalty log write failed: {exc}")
+                    self.last_penalty[robot] = (damage, outputs, pending, result)
+                    self.window_status += 1
+                    self.last_event = decode(data)
+                    self.record_robot_packet(robot, frame_type, now)
+                elif frame_type == 0x11 and len(data) == 9:
+                    _, _, _, robot, emergency, actual, pending, failed = struct.unpack("<HBBBBBBB", data)
+                    self.last_mode[robot] = (emergency, actual, pending, failed)
+                    self.last_event = decode(data)
+                    self.record_robot_packet(robot, frame_type, now)
+                elif frame_type == 0x12 and len(data)==10:
+                    robot=data[4];self.last_selftest[robot]=tuple(data[5:])
+                    self.last_event=decode(data);self.record_robot_packet(robot,frame_type,now)
                 elif frame_type == FRAME_DEVICE_HEALTH and len(data) == 6:
                     _, _, _, robot, online = struct.unpack("<HBBBB", data)
                     self.last_health[robot] = online
@@ -442,6 +486,13 @@ class CliServer:
         business = (f"hp={status[0]} heat={status[1]} power={status[2]}W alive={status[3]} "
                     f"shoot={status[4]} pwr={'ON' if status[5] else 'OFF'}") if status else "business=NO_STATUS"
         armor = "/".join("ON" if health & (1 << (node + 2)) else "OFF" for node in range(4))
+        penalty = self.last_penalty.get(robot)
+        mode = self.last_mode.get(robot)
+        if mode:
+            business += (f" EMERGENCY={'ON' if mode[0] else 'OFF'} l431_mode={mode[1]} "
+                         f"config_pending=0x{mode[2]:02X} failed=0x{mode[3]:02X}")
+        if penalty:
+            business += f" overheat_damage={penalty[0]} outputs={penalty[1]:02b} pending={penalty[2]} result={penalty[3]}"
         motion, seen = self.motion.get(robot, (0, 0.0))
         motion_text = MOTION_NAMES.get(motion, "UNKNOWN") if time.monotonic() - seen <= 2.0 else "UNKNOWN"
         return (f"R{robot}:{business} l431={'ON' if health & 0x01 else 'OFF'} "
@@ -558,7 +609,8 @@ def server_command(self: CliServer, line: str) -> bool:
     if name in {"quit", "exit"}:
         return False
     if name == "help":
-        self.output("Commands: devices | stats | assign ROBOT_ID CONTROLLER_MAC | reassign OLD_ROBOT_ID NEW_ROBOT_ID CONTROLLER_MAC | revive ROBOT_ID | start/end/yellow/power_on/power_off/status ROBOT_ID | hp ROBOT_ID HP | quit")
+        self.output("Commands: devices | stats | assign ROBOT_ID | reassign OLD_ROBOT_ID NEW_ROBOT_ID | start/end/power_on/power_off/status ROBOT_ID | hp ROBOT_ID HP (debug) | quit")
+        self.output("Rules: no in-round revival or automatic yellow-card damage; ESP32 applies thermal damage.")
         self.output("armor_thr ROBOT_ID NODE_ID still/moving VALUE | armor_thr_show ROBOT_ID")
         return True
     if name in {"devices", "device", "registry"}:
@@ -591,7 +643,7 @@ def server_command(self: CliServer, line: str) -> bool:
                                            (command.node, command.profile) != (node, profile)}
                 self.threshold_commands[tx] = ThresholdCommand(robot, node, profile, value, ip, frame, time.monotonic())
             self.send(ip, frame, f"ARMOR_THRESHOLD target={robot} node={node} {parts[3]}={value} tx={tx}")
-        elif name in {"reassign", "renumber"} and len(parts) == 4:
+        elif name in {"reassign", "renumber"} and len(parts) in {3, 4}:
             old_robot_id = int(parts[1])
             new_robot_id = int(parts[2])
             if not 1 <= old_robot_id <= 255 or not 1 <= new_robot_id <= 255:
@@ -605,17 +657,18 @@ def server_command(self: CliServer, line: str) -> bool:
             if conflict is not None and conflict.device_mac != entry.device_mac:
                 raise ValueError(f"robot {new_robot_id} is already assigned to ESP32 {conflict.device_mac}")
             device = mac_bytes(entry.device_mac)
-            controller = mac_bytes(parts[3])
-            controller_text = mac_text(controller)
+            controller = bytes(6) # Actual controller comes only from DEVICE_ANNOUNCE.
+            controller_text = entry.controller_mac or "disconnected"
             tx = self.next_transaction()
             frame = struct.pack("<HBBB6s6sI", MAGIC, V2, FRAME_ASSIGNMENT,
                                 new_robot_id, device, controller, tx)
             self.send(entry.ip, frame,
                       f"REASSIGN esp={entry.device_mac} ip={entry.ip} "
                       f"robot={old_robot_id}->{new_robot_id} controller={controller_text} tx={tx}")
+            if len(parts) == 4:
+                self.output("Legacy controller argument ignored; actual MAC is reported by ESP32")
             entry.robot_id = new_robot_id
-            entry.controller_mac = controller_text
-        elif name in {"assign", "controller"} and len(parts) == 3:
+        elif name == "assign" and len(parts) in {2, 3}:
             robot_id = int(parts[1])
             if not 1 <= robot_id <= 255:
                 raise ValueError("robot ID must be 1..255")
@@ -623,25 +676,20 @@ def server_command(self: CliServer, line: str) -> bool:
             device = mac_bytes(entry.device_mac)
             ip = entry.ip
             tx = self.next_transaction()
-            controller = mac_bytes(parts[2])
+            controller = bytes(6) # Never replay a cached controller binding.
             frame = struct.pack("<HBBB6s6sI", MAGIC, V2, FRAME_ASSIGNMENT,
                                 robot_id, device, controller, tx)
-            controller_text = mac_text(controller)
+            controller_text = entry.controller_mac or "disconnected"
             mode = "reassign" if is_reassignment else "auto-esp"
             self.send(ip, frame, f"ASSIGN {mode}={entry.device_mac} ip={ip} robot={robot_id} controller={controller_text} tx={tx}")
             # Keep the next command from choosing the same board while its
             # persistent assignment ACK is in flight.  A later announce is
             # authoritative and corrects this optimistic display if needed.
+            if len(parts) == 3:
+                self.output("Legacy controller argument ignored; actual MAC is reported by ESP32")
             entry.robot_id = robot_id
-            entry.controller_mac = controller_text
         elif name == "revive" and len(parts) == 2:
-            robot_id = int(parts[1])
-            ip = self.robot_ip(robot_id)
-            if robot_id not in self.revive_requests:
-                raise ValueError("no pending revive request for this robot")
-            sequence, tx = self.revive_requests[robot_id]
-            frame = struct.pack("<HBBBBI", MAGIC, V2, FRAME_REVIVE_APPROVE, robot_id, sequence, tx)
-            self.send(ip, frame, f"REVIVE_APPROVE target={robot_id} seq={sequence} tx={tx}")
+            raise ValueError("赛事规则5.4不设局内复活；开始新局使用 start")
         elif name in {"start", "end"} and len(parts) == 2:
             robot_id = int(parts[1])
             ip = self.robot_ip(robot_id)
@@ -664,11 +712,7 @@ def server_command(self: CliServer, line: str) -> bool:
             frame = struct.pack("<HBBB", MAGIC, V2, FRAME_STATUS_REQUEST, robot_id)
             self.send(ip, frame, f"STATUS_REQUEST target={robot_id}")
         elif name in {"yellow", "yellow_card"} and len(parts) == 2:
-            robot_id = int(parts[1])
-            ip = self.robot_ip(robot_id)
-            tx = self.next_transaction()
-            frame = struct.pack("<HBBBI", MAGIC, V2, FRAME_YELLOW_CARD, robot_id, tx)
-            self.send(ip, frame, f"YELLOW_CARD target={robot_id} tx={tx}")
+            raise ValueError("赛事规则第8章不采用黄牌自动扣血；由裁判处理违规")
         elif name in {"power_off", "force_power_off", "shutdown"} and len(parts) == 2:
             robot_id = int(parts[1])
             ip = self.robot_ip(robot_id)
@@ -708,16 +752,20 @@ def main() -> int:
     parser.add_argument("--robot-port", type=int, default=5006, help="ESP32 downlink UDP port")
     parser.add_argument("--watch", action="store_true",
                         help="print one receive summary per second; no interactive commands")
+    parser.add_argument("--penalty-log", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "logs" / "server" / "penalties.jsonl",
+                        help="append cumulative overheat damage changes as UTF-8 JSONL")
     parser.add_argument("--ui-hz", type=float, default=10.0,
                         help="interactive UI refresh rate in Hz (default: 10; statistics remain 1-second windows)")
     args = parser.parse_args()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.bind, args.port))
-    server = CliServer(sock=sock, robot_port=args.robot_port)
+    args.penalty_log.parent.mkdir(parents=True, exist_ok=True)
+    server = CliServer(sock=sock, robot_port=args.robot_port, penalty_log=args.penalty_log)
     threading.Thread(target=receive_loop, args=(server,), daemon=True).start()
     server.output(f"Formal V2 CLI listening on {args.bind}:{args.port}; robot downlink port={args.robot_port}")
-    server.output("Network: evil rats crazily squeak | data source: real L431PM")
+    server.output(f"Data source: ESP32 match authority + CAN nodes; penalty log: {args.penalty_log}")
     try:
         if args.watch:
             while True:

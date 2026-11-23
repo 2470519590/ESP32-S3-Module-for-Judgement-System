@@ -7,6 +7,7 @@
 /* All multi-byte fields are little-endian (ESP32 native byte order). */
 #define ROBOT_PROTOCOL_MAGIC 0x5254U
 #define ROBOT_PROTOCOL_VERSION 2U
+#define ROBOT_HP_MAX 300U
 
 typedef enum {
     ROBOT_FRAME_STATUS = 0x01,
@@ -24,6 +25,8 @@ typedef enum {
     ROBOT_FRAME_MOTION = 0x0E,
     ROBOT_FRAME_ARMOR_THRESHOLD_STATE = 0x0F,
     ROBOT_FRAME_DEVICE_ANNOUNCE = 0x0A,
+    ROBOT_FRAME_PENALTY_STATUS = 0x10,
+    ROBOT_FRAME_RULE_MODE = 0x11,
     ROBOT_FRAME_GAME_START = 0x81,
     ROBOT_FRAME_GAME_END = 0x82,
     ROBOT_FRAME_ASSIGNMENT = 0x83,
@@ -37,7 +40,9 @@ typedef enum {
     ROBOT_FRAME_ACK = 0xF0,
 } robot_frame_type_t;
 
-/* ESP32 -> server, 10 Hz. Size: 14 bytes. */
+/* ESP32 -> server, 10 Hz after assignment, regardless of L431 availability.
+ * Size: 14 bytes. Values are cached; DEVICE_HEALTH describes source availability.
+ * Before the first sample/local match, fields are zero, not a death event. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version;
@@ -53,7 +58,7 @@ typedef struct __attribute__((packed)) {
 
 /* ESP32 -> server, 10 Hz. Size: 6 bytes.
  * component_online bit0=L431PM, bit1=gun, bit2..5=armor NodeID 1..4.
- * When bit0 is clear, all downstream bits are clear as their state is stale. */
+ * Each slave has independent CAN availability; bit0 does not gate other bits. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version;
@@ -98,7 +103,7 @@ typedef struct __attribute__((packed)) {
     uint32_t transaction_id;
 } robot_yellow_card_v2_frame_t;
 
-/* Server -> ESP32, force L431PM to switch off chassis output. Size: 9 bytes. */
+/* Server -> ESP32, locally block controller output. Size: 9 bytes. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version;
@@ -107,7 +112,7 @@ typedef struct __attribute__((packed)) {
     uint32_t transaction_id;
 } robot_force_power_off_v2_frame_t;
 
-/* Server -> ESP32, request L431PM to switch on chassis output. Size: 9 bytes. */
+/* Server -> ESP32, locally unblock controller output. Size: 9 bytes. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version;
@@ -117,6 +122,7 @@ typedef struct __attribute__((packed)) {
 } robot_force_power_on_v2_frame_t;
 
 /* ESP32 -> server device registry heartbeat. Size: 25 bytes.
+ * Sent immediately on IP/socket readiness and every 2 seconds, without L431.
  * robot_id is zero until the server assigns this physical ESP32. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
@@ -137,7 +143,7 @@ typedef struct __attribute__((packed)) {
     uint8_t frame_type;
     uint8_t robot_id;
     uint8_t target_device_mac[6];
-    uint8_t controller_mac[6];
+    uint8_t controller_mac[6]; /* reserved compatibility field; ignored, server sends zero */
     uint32_t transaction_id;
 } robot_assignment_v2_frame_t;
 
@@ -149,7 +155,7 @@ typedef struct __attribute__((packed)) {
     uint8_t target_robot_id;
 } robot_status_request_v2_frame_t;
 
-/* Server -> ESP32, set HP through L431. Size: 11 bytes. */
+/* Server -> ESP32, set ESP32 referee HP. Size: 11 bytes. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version;
@@ -165,14 +171,14 @@ typedef struct __attribute__((packed)) {
     uint8_t version, frame_type, robot_id, motion, sequence;
 } robot_motion_v2_frame_t;
 
-/* One NodeID, one profile (0=still, 1=moving); saved by L431, not armor. */
+/* One NodeID, one profile (0=still, 1=moving); retired legacy interface; current firmware rejects it. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version, frame_type, robot_id, node, profile;
     uint32_t value, transaction_id;
 } robot_threshold_set_v2_frame_t;
 
-/* L431 authoritative snapshot. ACK=stored; applied_mask=CAN ACK received. */
+/* Legacy threshold snapshot, no longer emitted by the CAN master. */
 typedef struct __attribute__((packed)) {
     uint16_t magic;
     uint8_t version, frame_type, robot_id, node, motion;
@@ -210,7 +216,7 @@ _Static_assert(sizeof(robot_status_request_v2_frame_t) == 5U, "V2 status request
 _Static_assert(sizeof(robot_set_hp_v2_frame_t) == 11U, "V2 set HP must be 11 bytes");
 _Static_assert(sizeof(robot_ack_v2_frame_t) == 10U, "V2 ACK must be 10 bytes");
 
-/* Call these from normal FreeRTOS task context after obtaining data from L431. */
+/* Call these from normal FreeRTOS task context after obtaining native referee data. */
 void robot_network_set_status(uint16_t hp, bool alive, bool shoot_enabled);
 bool robot_network_publish_death(void);
 bool robot_network_publish_revive(void);
