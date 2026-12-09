@@ -4,6 +4,7 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/mcpwm_cap.h"
+#include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -68,6 +69,7 @@ static bool IRAM_ATTR Capture(mcpwm_cap_channel_handle_t channel,
 static unsigned U16(const uint8_t *p) { return p[0] | ((unsigned)p[1] << 8); }
 void app_main(void)
 {
+    printf("Firmware version: %s\n", esp_app_get_description()->version);
     /* GPIO17 was UART TX in the main application. Here it is strictly an input. */
     ESP_ERROR_CHECK(gpio_reset_pin(CAPTURE_GPIO));
     ESP_ERROR_CHECK(gpio_set_direction(CAPTURE_GPIO, GPIO_MODE_INPUT));

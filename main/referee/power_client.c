@@ -2,6 +2,25 @@
 #include "power_config.h"
 #include "match_config.h"
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "ota/vehicle_diag.h"
+#include "comm_selftest.h"
+#include "power_uart_wire.h"
+#include "driver/uart.h"
+#include "esp_log.h"
+static PowerUartRx power_uart_rx;
+static uint8_t power_uart_ready;
+static uint8_t Send(uint16_t id, const uint8_t *data, uint8_t len)
+{
+    if (!power_uart_ready) return 0;
+    uint8_t frame[POWER_UART_FRAME_SIZE];
+    PowerUart_Encode(frame, id, data, len);
+    return uart_write_bytes(UART_NUM_1, frame, sizeof(frame)) == sizeof(frame);
+}
+#else
+#define Send BSP_Can_Send
+#define VehicleDiag_Active() 0
+#endif
 
 power_client_state_t power_client;
 static uint32_t next_poll, state_due;
@@ -18,13 +37,13 @@ static desired_parameter_t desired[6];
 static int8_t active_config;
 /* 周期查询没有sequence；只读请求按回复ID完成。一条查询最多补发一次，
  * 不阻塞CAN任务，不改变原来的10Hz/1Hz周期，也不成为比赛业务前置条件。 */
-static const uint16_t query_ids[6]={0x300,0x310,0x330,0x332,0x334,0x336};
-static uint8_t query_waiting[6]; /* 0空闲，1首次发送，2已补发 */
-static uint32_t query_due[6];
+static const uint16_t query_ids[POWER_QUERY_COUNT]={0x300,0x310,0x330,0x332,0x334,0x336};
+static uint8_t query_waiting[POWER_QUERY_COUNT]; /* 0空闲，1首次发送，2已补发 */
+static uint32_t query_due[POWER_QUERY_COUNT];
 static void SendQuery(unsigned i,uint32_t now,uint8_t retry)
 {
     uint8_t channel=0;
-    if (!BSP_Can_Send(query_ids[i],&channel,i==5 ? 1 : 0)) power_client.tx_failed++;
+    if (!Send(query_ids[i],&channel,i==5 ? 1 : 0)) power_client.tx_failed++;
     query_waiting[i]=retry ? 2 : 1;
     query_due[i]=now+20U; /* 已测回复最大2.2ms；覆盖至少两个10ms任务周期 */
     if(retry)power_client.query_retries++;
@@ -42,6 +61,19 @@ static void Resync(uint32_t now)
 }
 static uint16_t le16(const uint8_t *d) { return (uint16_t)(d[0] | (uint16_t)d[1] << 8); }
 static uint32_t le32(const uint8_t *d) { return d[0] | (uint32_t)d[1] << 8 | (uint32_t)d[2] << 16 | (uint32_t)d[3] << 24; }
+#ifdef ESP_PLATFORM
+void PowerClient_StartUart(void)
+{
+    const uart_config_t config = {.baud_rate = CONFIG_ROBOT_RESERVED_UART_BAUD,
+        .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE, .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE, .source_clk = UART_SCLK_DEFAULT};
+    esp_err_t err = uart_driver_install(UART_NUM_1, 512, 512, 0, NULL, 0);
+    if (err == ESP_OK) err = uart_param_config(UART_NUM_1, &config);
+    if (err == ESP_OK) err = uart_set_pin(UART_NUM_1, 17, 18, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+    power_uart_ready = err == ESP_OK;
+    if (err != ESP_OK) ESP_LOGE("power_uart", "UART1 init failed: %s", esp_err_to_name(err));
+}
+#endif
 void PowerClient_Init(void)
 {
     memset(&power_client, 0, sizeof(power_client));
@@ -220,8 +252,12 @@ uint8_t PowerClient_OnFrame(const BSP_CanFrame_t *f, uint32_t now)
         break;
     default: return 0;
     }
-    for(unsigned i=0;i<6;i++) {
-        if(f->standard_id!=query_ids[i]+1U || !query_waiting[i])continue;
+    for (unsigned i = 0; i < POWER_QUERY_COUNT; i++) {
+        if (f->standard_id != query_ids[i] + 1U) continue;
+        if (VehicleDiag_Active()) {
+            power_client.query_replies[i]++;
+            power_client.query_last_ms[i] = now;
+        }
         if(query_waiting[i]==2)power_client.query_recovered++;
         query_waiting[i]=0;
         break;
@@ -233,6 +269,15 @@ uint8_t PowerClient_OnFrame(const BSP_CanFrame_t *f, uint32_t now)
 }
 void PowerClient_Task(uint32_t now)
 {
+#ifdef ESP_PLATFORM
+    uint8_t bytes[128];
+    int n = power_uart_ready ? uart_read_bytes(UART_NUM_1, bytes, sizeof(bytes), 0) : 0;
+    for (int i = 0; i < n; ++i) {
+        BSP_CanFrame_t frame;
+        if (PowerUart_Feed(&power_uart_rx, bytes[i], &frame) && PowerClient_OnFrame(&frame, now) &&
+            frame.standard_id == 0x331U) CommSelftest_Observe(0x331U, NULL);
+    }
+#endif
     /* 正常输出不等待08；应急开启只等旁路确认。混合意图中的OFF先执行，
      * 不等任何模式/参数/在线状态，且不改变业务事务序号。 */
     uint8_t mode_ready = !REFEREE_EMERGENCY_MODE ||
@@ -244,7 +289,7 @@ void PowerClient_Task(uint32_t now)
         uint8_t values = power_client.outputs_value & mask;
         if (mask) {
             uint8_t d[8] = {mask, values, power_client.outputs_sequence};
-            if (BSP_Can_Send(0x33A, d, 8)) {
+            if (Send(0x33A, d, 8)) {
                 outputs_wire_mask = mask; outputs_wire_value = values;
             } else power_client.tx_failed++;
         }
@@ -284,11 +329,11 @@ void PowerClient_Task(uint32_t now)
             state_pending = 1;
         }
         uint8_t data[8] = {pending_state, state_sequence};
-        if (!BSP_Can_Send(0x338, data, 8)) power_client.tx_failed++;
+        if (!Send(0x338, data, 8)) power_client.tx_failed++;
         state_due = now + 100U;
     }
     if (power_client.parameter_pending && (int32_t)(now - parameter_due) >= 0) {
-        if (!BSP_Can_Send(0x322, parameter_request, 8)) power_client.tx_failed++;
+        if (!Send(0x322, parameter_request, 8)) power_client.tx_failed++;
         parameter_due = now + 100U;
     }
 }

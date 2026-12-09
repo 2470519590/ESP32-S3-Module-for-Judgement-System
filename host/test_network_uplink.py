@@ -26,11 +26,13 @@ fixture = r'''
 #include <assert.h>
 #include <setjmp.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include "robot_protocol.h"
 #include "l431_link.h"
+#include "ota/robot_ota.h"
 typedef unsigned TickType_t;
 #define pdMS_TO_TICKS(n) (n)
 #define pdPASS 1
@@ -59,6 +61,15 @@ typedef struct {
  uint8_t device_online_mask;
 } robot_state_t;
 typedef struct {robot_frame_type_t frame_type; uint16_t hp;} pending_event_t;
+typedef struct {l431_event_t event; uint8_t sequence; robot_frame_type_t frame_type;} referee_persist_t;
+enum {s_persist_request=1, s_persist_ack=2};
+static atomic_bool s_clear_revive_pending;
+static bool persist_pending,persist_ok;
+static unsigned persist_acks;
+static void clear_revive_requests(void) {}
+static void xQueueOverwrite(int q, const referee_persist_t *item) {
+ assert(q==s_persist_ack && item->sequence==7); ++persist_acks;
+}
 static robot_state_t s_state;
 static uint32_t s_overheat_damage;
 static uint8_t s_outputs_actual, s_outputs_pending, s_outputs_result;
@@ -76,9 +87,14 @@ static unsigned xEventGroupGetBits(int a) {(void)a;return wifi;}
 static void vTaskDelay(unsigned n) {(void)n;longjmp(finish,1);}
 static void vTaskDelayUntil(TickType_t *a,unsigned b) {(void)a;(void)b;longjmp(finish,1);}
 static int xQueueReceive(int a,void *b,unsigned c) {(void)a;(void)c;
+ if(a==s_persist_request) {
+  if(!persist_pending) return 0;
+  persist_pending=false; *(referee_persist_t *)b=(referee_persist_t){.frame_type=ROBOT_FRAME_HIT,.sequence=7};
+  return pdPASS;
+ }
  if(queued_event) { *(pending_event_t *)b=(pending_event_t){.frame_type=ROBOT_FRAME_HIT}; queued_event=0; return pdPASS; } return 0; }
 static int xQueueSendToFront(int a,void *b,unsigned c) {(void)a;(void)b;(void)c;queued_event=1;return pdPASS;}
-static bool enqueue_reliable_event(robot_frame_type_t t,uint8_t n) {(void)t;(void)n;return true;}
+static bool enqueue_reliable_event(robot_frame_type_t t,uint8_t n) {assert(t==ROBOT_FRAME_HIT && n==7);return persist_ok;}
 static void service_reliable_events(int a,const struct sockaddr_in *b) {(void)a;(void)b;}
 static void xbox_ble_get_connected_address(uint8_t *p) {memset(p,0,6);}
 static const char *server_ip_current(void) {return "127.0.0.1";}
@@ -121,6 +137,13 @@ int main(void) {
  send_fail=1;queued_event=1; cycle(3);
  assert(counts[ROBOT_FRAME_HIT]==1 && queued_event==1);
  assert(counts[ROBOT_FRAME_STATUS]==1 && counts[ROBOT_FRAME_DEVICE_HEALTH]==1);
+ wifi=0;
+ persist_pending=true;
+ if(!setjmp(finish)) robot_send_task(NULL);
+ assert(!persist_pending && persist_acks==0);
+ persist_ok=persist_pending=true;
+ if(!setjmp(finish)) robot_send_task(NULL);
+ assert(!persist_pending && persist_acks==1);
  puts("uplink: anonymous boot, assigned boot without UART/server response, CAN slaves independently online/lost, reconnect: PASS");
 }
 '''
@@ -128,6 +151,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix="esp32_uplink_") as directory:
     path = Path(directory)
     test = path / "test.c"
+    (path / "sdkconfig.h").write_text("#define CONFIG_ROBOT_OTA_ENABLE 0\n")
     test.write_text(fixture + "\n" + "\n".join(function(signature) for signature in (
         "static void send_current_status(",
         "static void send_device_health(",
@@ -136,6 +160,6 @@ with tempfile.TemporaryDirectory(prefix="esp32_uplink_") as directory:
         "static void robot_send_task(",
     )) + checks, encoding="utf-8")
     subprocess.run(["gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
-                    "-fsanitize=undefined", "-I", str(ROOT / "main"), str(test),
+                    "-fsanitize=undefined", "-I", str(path), "-I", str(ROOT / "main"), str(test),
                     "-o", str(path / "test")], check=True)
     subprocess.run([str(path / "test")], check=True)

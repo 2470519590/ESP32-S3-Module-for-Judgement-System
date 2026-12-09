@@ -1,3 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
+set(version_file "${CMAKE_CURRENT_LIST_DIR}/../../version.txt")
+file(STRINGS "${version_file}" PROJECT_VER LIMIT_COUNT 1)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${version_file}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(fsk_receiver_bench)

@@ -3,25 +3,24 @@
 import argparse
 from binascii import crc_hqx
 from collections import Counter, defaultdict
-import csv
 from datetime import datetime
 from pathlib import Path
 import random
-from statistics import median
+import secrets
 import struct
 import sys
 import time
 
 
-ROOT = Path(__file__).resolve().parents[2]
 DURATIONS = (30, 60, 180, 300)
+VERSION_QUERY, VERSION_REPLY = 0x4E0, 0x4E1
+SERIAL_QUERY, SERIAL_REPLY = 0x4E2, 0x4E3
+IDENTITY_QUERY, IDENTITY_REPLY = 0x4E4, 0x4E5
 POWER_POLLS = {
     0x300: ("电管探测", 1), 0x310: ("电管故障", 1), 0x330: ("电管状态", 1),
     0x332: ("底盘电压/电流/功率", 10), 0x334: ("非底盘电压/电流/功率", 10),
     0x336: ("底盘缓冲能量", 10),
 }
-POWER_COMMANDS = {0x320: "电管参数读取", 0x322: "电管参数设置",
-                  0x338: "电管比赛状态", 0x33A: "电管输出开关"}
 
 
 def armor_base(node):
@@ -33,6 +32,38 @@ def uid_signature(uid):
     for byte in uid:
         token = ((token ^ byte) * 16777619) & 0xFFFFFFFF
     return (token & 0xFFFFFF).to_bytes(3, "little") + struct.pack("<H", crc_hqx(uid, 0xFFFF))
+
+
+def identity_digest(challenge, serial, version):
+    crc = 0
+    for byte in challenge + bytes.fromhex(serial) + version:
+        crc ^= byte << 56
+        for _ in range(8):
+            crc = ((crc << 1) & 0xFFFFFFFFFFFFFFFF) ^ (0x42F0E1EBA9EA3693 if crc >> 63 else 0)
+    return crc.to_bytes(8, "big")
+
+
+def identity_issues(identity, expected_version, expected_serial):
+    serials, versions = identity["serials"], identity["versions"]
+    if len(serials) != 1:
+        return ["有线 CAN 同一条总线只允许一台 ESP32 参加本测试" if serials else "未收到有效的 ESP32 哈希序列号"]
+    serial = next(iter(serials))
+    issues = []
+    if expected_serial and serial != expected_serial:
+        issues.append(f"板号不匹配，预期 {expected_serial}")
+    if not versions:
+        return issues + ["未收到固件版本"]
+    expected = expected_version.encode("ascii").ljust(8, b"\0")
+    if versions != {expected}:
+        readable = ", ".join(v.rstrip(b"\0").decode("ascii", errors="replace") for v in sorted(versions))
+        return issues + [f"固件版本：预期 {expected_version}，实读 {readable}"]
+    valid = {identity_digest(challenge, serial, expected) for challenge in identity["challenges"]}
+    proofs = identity["proofs"]
+    if not proofs:
+        issues.append("未收到 CAN 联合身份回复（0x4E5），请确认已更新 ESP32 固件")
+    elif not proofs <= valid:
+        issues.append("CAN 联合身份不匹配：有回复不属于本轮板号与版本组合")
+    return issues
 
 
 class Slaves:
@@ -91,22 +122,27 @@ class Slaves:
         return []
 
 
-def choose_duration():
-    print("测试时长：[1] 30 秒（默认）  [2] 60 秒  [3] 3 分钟  [4] 5 分钟")
+def choose_duration(round_no):
+    print(f"\n【等待开始第 {round_no} 轮】")
+    print("测试时长：[1] 30 秒（默认）  [2] 60 秒  [3] 3 分钟  [4] 5 分钟  [Q] 退出")
     choices = dict(zip("1234", DURATIONS))
     while True:
-        choice = input("输入档位并回车，直接回车选 30 秒：").strip() or "1"
+        choice = input("请选择（直接回车选 30 秒）：").strip().lower() or "1"
+        if choice == "q":
+            return None
         if choice in choices:
             return choices[choice]
-        print("请输入 1、2、3 或 4。")
+        print("请输入 1、2、3、4 或 Q。")
 
 
-def run_bench(can, channel, frame_type, log, duration):
+def run_bench(can, channel, frame_type, duration, identity):
     slaves = Slaves()
     rng = random.Random(431)
     rx, tx = Counter(), Counter()
     poll_times = defaultdict(list)
     rejected = 0
+    version = serial = None
+    identity_shown = False
     start = time.monotonic()
     next_progress = 0
     next_shot = rng.uniform(4, 7)
@@ -114,15 +150,28 @@ def run_bench(can, channel, frame_type, log, duration):
     next_hit = rng.uniform(8, 11) * hit_interval_scale
     hit_index = 0
     pending = [(0x212, b"")]
+    next_identity_query = 0.0
     while (elapsed := time.monotonic() - start) < duration:
         for frame in can.receive(channel, max_frames=256):
-            log.writerow((f"{elapsed:.6f}", "RX", f"{frame.id:03X}", frame.dlc, frame.data.hex(" "),
-                          frame.timestamp if frame.time_flag else "", int(frame.extended), int(frame.remote)))
             if frame.extended or frame.remote:
                 continue
+            if len(frame.data) == 8:
+                if frame.id == VERSION_REPLY:
+                    version = frame.data.rstrip(b"\0").decode("ascii", errors="replace")
+                    identity["versions"].add(bytes(frame.data))
+                elif frame.id == SERIAL_REPLY:
+                    serial = frame.data.hex().upper()
+                    if serial != "0000000000000000":
+                        identity["serials"].add(serial)
+                elif frame.id == IDENTITY_REPLY:
+                    identity["proofs"].add(bytes(frame.data))
             rx[frame.id] += 1
             poll_times[frame.id].append((elapsed, frame.timestamp if frame.time_flag else None))
             pending.extend(slaves.on_frame(frame.id, frame.data))
+
+        if elapsed >= next_identity_query:
+            pending.extend(((VERSION_QUERY, b""), (SERIAL_QUERY, b""), (IDENTITY_QUERY, secrets.token_bytes(8))))
+            next_identity_query = elapsed + 2.0
 
         if elapsed >= next_shot and rx[0x231]:
             slaves.shots += 1
@@ -137,21 +186,26 @@ def run_bench(can, channel, frame_type, log, duration):
         if pending:
             accepted = can.transmit(channel, [frame_type(id=ident, data=data) for ident, data in pending])
             rejected += len(pending) - accepted
-            for index, (ident, data) in enumerate(pending):
-                queued = index < accepted
-                if queued:
-                    tx[ident] += 1
-                log.writerow((f"{elapsed:.6f}", "TX_QUEUED" if queued else "TX_REJECTED",
-                              f"{ident:03X}", len(data), data.hex(" "), "", 0, 0))
+            tx.update(ident for ident, _ in pending[:accepted])
+            identity["challenges"].update(payload for ident, payload in pending[:accepted] if ident == IDENTITY_QUERY)
             pending.clear()
 
+        if not identity_shown and version and serial:
+            print_identity(version, serial)
+            identity_shown = True
         if elapsed >= next_progress:
             progress(elapsed, duration, len(slaves.nodes), rx, tx)
             next_progress = int(elapsed) + 1
         time.sleep(0.001)
     progress(duration, duration, len(slaves.nodes), rx, tx)
     print()
+    if not identity_shown:
+        print_identity(version, serial)
     return slaves, rx, tx, poll_times, rejected
+
+
+def print_identity(version, serial):
+    print(f"\nESP32 固件版本：{version or '未收到'}；哈希序列号：{serial or '未收到'}", flush=True)
 
 
 def progress(elapsed, duration, nodes, rx, tx):
@@ -161,28 +215,23 @@ def progress(elapsed, duration, nodes, rx, tx):
           f"RX {sum(rx.values()):5}  TX {sum(tx.values()):5}  电管状态 {rx[0x331]:3}", end="", flush=True)
 
 
-def show_result(slaves, rx, tx, poll_times, rejected, duration):
+def show_result(slaves, rx, tx, poll_times, rejected, duration, identity, expected_version, expected_serial=None):
     rows = [("枪管状态", 0x231, 10)]
     rows.extend((label, ident, hz) for ident, (label, hz) in POWER_POLLS.items())
     rows.extend((f"装甲板 NodeID {node} 状态", armor_base(node) + 4, 10)
                 for node in sorted(slaves.assigned))
-    issues = []
-    details = []
+    issues = identity_issues(identity, expected_version, expected_serial)
     if len(set(slaves.nodes.values())) != 2:
         issues.append("结束时未完成两块模拟装甲板的编号")
     for label, ident, target in rows:
         times = poll_times[ident]
-        intervals = [((b[1] - a[1]) & 0xFFFFFFFF) * 0.1
-                     if a[1] is not None and b[1] is not None else (b[0] - a[0]) * 1000
-                     for a, b in zip(times, times[1:])]
-        # 用首末查询间隔算频率，避免上电枚举时间被算进装甲板轮询周期。
-        hz = (len(intervals) * 1000 / sum(intervals)) if sum(intervals) > 0 else 0
-        cadence = f"实测 {hz:.2f} Hz，间隔中值 {median(intervals):.1f} ms，最大 {max(intervals):.1f} ms" if intervals else "采样不足"
+        # 按查询间隔计算，排除上电枚举所用时间。
+        span_ms = sum(((b[1] - a[1]) & 0xFFFFFFFF) * 0.1
+                      if a[1] is not None and b[1] is not None else (b[0] - a[0]) * 1000
+                      for a, b in zip(times, times[1:]))
+        hz = (len(times) - 1) * 1000 / span_ms if span_ms > 0 else 0
         real_power = ident in POWER_POLLS
         replies = (rx if real_power else tx)[ident + 1]
-        reply_label = "实收应答" if real_power else "模拟应答入队"
-        details.append(f"  {label} {ident:03X}/{ident + 1:03X}：查询 {rx[ident]} / {reply_label} {replies}，"
-                       f"目标 {target} Hz，{cadence}")
         if rx[ident] < 2 or not replies or (not real_power and not hz):
             issues.append(f"{label}（0x{ident:03X}）查询或应答不足")
         elif real_power and not (0.9 * target <= replies / duration <= 1.1 * target):
@@ -191,41 +240,37 @@ def show_result(slaves, rx, tx, poll_times, rejected, duration):
             issues.append(f"{label}（0x{ident:03X}）{hz:.2f} Hz，目标 {target} Hz")
     if not tx[0x230]:
         issues.append("未发送射击事件")
-    if any(not slaves.acked_hits[node] for node in slaves.nodes) or slaves.pending_hits:
-        issues.append("两块装甲板的受击 ACK 未全部收到")
+    for node in sorted(slaves.assigned):
+        sent = tx[armor_base(node) + 3]
+        acked = slaves.acked_hits[node]
+        if not sent or acked != sent:
+            issues.append(f"装甲板 NodeID {node} 受击 ACK：收到 {acked} / 模拟发送 {sent}")
     if rejected:
         issues.append(f"适配器拒绝了 {rejected} 帧模拟发送")
 
-    print(f"\n{duration} 秒测试结论：{'发现异常' if issues else '快速检查通过'}")
+    print(f"[{identity_label(identity, expected_serial)}] " + ("测试不通过：" if issues else "测试通过"))
     for issue in issues:
-        print(f"  异常：{issue}")
-    power_queries = sum(rx[ident] for ident in POWER_POLLS)
-    power_replies = sum(rx[ident + 1] for ident in POWER_POLLS)
-    print(f"  电管周期查询 / 实收应答：{power_queries} / {power_replies}（查询数含补发，差值不是最终丢包数）")
-    print(f"  装甲板受击 ACK：{sum(slaves.acked_hits.values())}/{sum(slaves.hit_sequence.values())}")
-    print("  快检允许目标频率上下浮动 10%；电管按实收应答频率检查。")
-    print("\n明细（模拟应答入队仅表示适配器接受发送）：")
-    print("\n".join(details))
-    print(f"  枚举 {rx[0x120]} 轮，分配 ACK {tx[0x123]} 帧，"
-          f"识别到的模拟 UID {len(set(slaves.assigned.values()))}/2")
-    print(f"  射击事件发送 {tx[0x230]} 帧；枪管控制请求/应答 {rx[0x233]}/{tx[0x234]}")
-    for node in sorted(slaves.assigned):
-        print(f"  装甲板 NodeID {node} 受击发送/收到 ACK：{tx[armor_base(node) + 3]}/{slaves.acked_hits[node]}")
-    for ident, label in POWER_COMMANDS.items():
-        counts = "本轮未观测到请求或应答" if not (rx[ident] or rx[ident + 1]) else f"请求/实收应答 {rx[ident]}/{rx[ident + 1]}"
-        print(f"  {label} {ident:03X}/{ident + 1:03X}：{counts}")
-    print(f"  适配器未接受 TX：{rejected} 帧")
+        print(f"  - {issue}")
     return int(bool(issues))
 
 
-def main():
+def identity_label(identity, expected_serial=None):
+    return ", ".join(sorted(identity["serials"])) or (f"预期 {expected_serial}，未收到板号" if expected_serial else "序列号未识别")
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", type=int, choices=(1, 2), default=2, help="分析仪物理通道，默认 CAN2")
     parser.add_argument("--device-index", type=int, default=0, help="适配器编号，默认 0")
     parser.add_argument("--can-tools", type=Path, default=Path("E:/py_proj_new/canCheckin"))
     parser.add_argument("--yes", action="store_true", help="直接开始，适用于命令行自动运行")
     parser.add_argument("--duration", type=int, choices=DURATIONS, help="直接按指定秒数运行，跳过档位菜单")
-    args = parser.parse_args()
+    parser.add_argument("--version", default=None, help="预期 CAN 固件版本，默认读取工程 version.txt")
+    parser.add_argument("--serial", type=str.upper, help="可选：要求有线设备返回指定的哈希序列号")
+    args = parser.parse_args(argv)
+    expected_version = args.version or (Path(__file__).resolve().parents[2] / "version.txt").read_text(encoding="utf-8").strip()
+    if not expected_version.isascii() or not 1 <= len(expected_version) <= 8:
+        parser.error("预期版本必须为 1–8 个 ASCII 字符")
     sys.path.insert(0, str(args.can_tools.resolve()))
     try:
         from canlib import CanDevice, CanError, CanFrame
@@ -233,35 +278,40 @@ def main():
         parser.error(f"无法从 {args.can_tools} 加载 canCheckin 的 canlib.py：{exc}")
 
     print(f"ESP32 CAN 台架测试 · CAN{args.channel} · 500 kbit/s")
-    print("CAN 总线接 ESP32、L431 电管和 USB-CAN 分析仪。分析仪模拟两块装甲板和枪管。")
+    print(f"CAN 总线接一台 ESP32、L431 电管和 USB-CAN 分析仪。分析仪模拟两块装甲板和枪管。预期版本 {expected_version}。")
     print("关闭占用分析仪的其他软件。保持 ESP32 和 L431 电管上电，电管输出可空载测试。")
-    trace = None
-    try:
-        duration = args.duration or (DURATIONS[0] if args.yes else choose_duration())
-        print(f"开始 {duration} 秒测试。")
-        trace = ROOT / "logs" / "can_only" / f"can_{datetime.now():%Y%m%d_%H%M%S_%f}.csv"
-        trace.parent.mkdir(parents=True, exist_ok=True)
-        with CanDevice(dev_index=args.device_index) as can:
-            channel = args.channel - 1
-            can.setup_channels([channel], 500000)
-            with trace.open("w", newline="", encoding="utf-8-sig") as f:
-                log = csv.writer(f)
-                log.writerow(("elapsed_s", "direction", "id_hex", "dlc", "data_hex",
-                              "adapter_tick_0.1ms", "extended", "remote"))
-                result = run_bench(can, channel, CanFrame, log, duration)
-        code = show_result(*result, duration)
-        print(f"  CAN 帧日志：{trace}")
-        return code
-    except (CanError, OSError) as exc:
-        print(f"\n测试中断：{exc}", file=sys.stderr)
-        if hint := getattr(exc, "hint", ""):
-            print(hint, file=sys.stderr)
-        if trace is not None and trace.is_file():
-            print(f"  CAN 帧日志：{trace}", file=sys.stderr)
-        return 1
-    except (KeyboardInterrupt, EOFError):
-        print("\n测试已取消。")
-        return 130
+    one_shot_duration = args.duration or (DURATIONS[0] if args.yes else None)
+    channel = args.channel - 1
+    round_no = 1
+    while True:
+        try:
+            duration = one_shot_duration or choose_duration(round_no)
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return 0
+        if duration is None:
+            return 0
+
+        print(f"\n【第 {round_no} 轮已启动】{datetime.now():%H:%M:%S} · {duration} 秒 · 正在打开 CAN{args.channel}…",
+              flush=True)
+        identity = {"versions": set(), "serials": set(), "challenges": set(), "proofs": set()}
+        try:
+            with CanDevice(dev_index=args.device_index) as can:
+                can.setup_channels([channel], 500000)
+                print(f"【第 {round_no} 轮测试中】", flush=True)
+                result = run_bench(can, channel, CanFrame, duration, identity)
+            print(f"【第 {round_no} 轮结束】{datetime.now():%H:%M:%S}", flush=True)
+            code = show_result(*result, duration, identity, expected_version, args.serial)
+        except (CanError, OSError) as exc:
+            print(f"\n【第 {round_no} 轮中断】{datetime.now():%H:%M:%S} · [{identity_label(identity, args.serial)}] 测试不通过：{exc}",
+                  file=sys.stderr, flush=True)
+            code = 1
+        except KeyboardInterrupt:
+            print(f"\n【第 {round_no} 轮已取消】{datetime.now():%H:%M:%S}", flush=True)
+            code = 130
+        if one_shot_duration is not None:
+            return code
+        round_no += 1
 
 
 if __name__ == "__main__":

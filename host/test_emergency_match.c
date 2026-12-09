@@ -12,6 +12,7 @@ static unsigned limit_writes;
 void PowerClient_RequestOutputs(uint8_t m,uint8_t v) {power_client.outputs_mask=m;power_client.outputs_value=v;}
 void PowerClient_RetryOutputs(void) {}
 void PowerClient_SetRobotState(uint8_t s) {(void)s;}
+uint8_t PowerClient_SetParameter(uint8_t id,uint8_t ch,uint32_t value) {(void)id;(void)ch;(void)value;return 1;}
 void PowerClient_SetLimit(uint32_t w) {(void)w;limit_writes++;}
 void APP_RefereeCan_RequestGunNetworkProfile(uint8_t p) {(void)p;}
 uint8_t APP_ArmorEnum_IsNodeAssigned(uint8_t n) {(void)n;return 1;}

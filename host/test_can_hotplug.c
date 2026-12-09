@@ -84,7 +84,7 @@ int main(void)
     for(unsigned j=0;j<12;j++)boards[i].uid[j]=(uint8_t)(i*17+j);
     boards[i].fragment=4;
   }
-  APP_RefereeCan_Init();run(4000);
+  APP_RefereeCan_Init("V1.0.0");run(4000);
   assert(APP_ArmorEnum_ActiveNodeCount()==0 && !referee_can_monitor.gun_online && gun_queries>=38);
   boards[0].present=1;run(5500);
   assert(APP_ArmorEnum_ActiveNodeCount()==1 && referee_can_monitor.armor_nodes[0].online);

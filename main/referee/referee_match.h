@@ -5,6 +5,8 @@
 void RefereeMatch_Init(const l431_link_callbacks_t *callbacks);
 /* 初始化后立即执行一次，不依赖网络；服务器START另受应急10秒限制。 */
 void RefereeMatch_PowerOn(uint32_t now);
+void RefereeMatch_BeginStartup(uint32_t now);
+uint8_t RefereeMatch_IsWarmingUp(void);
 uint8_t RefereeMatch_IsAlive(void);
 void RefereeMatch_SetPaused(uint8_t paused,uint32_t now);
 uint8_t RefereeMatch_IsPaused(void);

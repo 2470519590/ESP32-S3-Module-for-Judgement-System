@@ -44,7 +44,8 @@ static jmp_buf stop;
 static unsigned xTaskGetTickCount(void) {return 100;}
 static void xSemaphoreTake(int a,int b) {(void)a;(void)b;}
 static void xSemaphoreGive(int a) {(void)a;}
-static void clear_revive_requests(void) {}
+#include <stdatomic.h>
+static atomic_bool s_clear_revive_pending;
 static void robot_network_set_status(unsigned h,bool a,bool s) {(void)h;(void)a;(void)s;}
 #define ROBOT_HP_MAX 300
 static uint8_t RefereeMatch_Command(uint8_t c,uint16_t v,uint8_t n,uint8_t p,uint32_t t,uint32_t now)

@@ -8,9 +8,9 @@ source=(root/'main/main.c').read_text(encoding='utf-8')
 start=source.index('static void referee_can_task(void *arg)')
 end=source.index('\nvoid robot_network_on_server_datagram',start)
 app=source[source.index('void app_main(void)'):]
-assert app.index('xTaskCreate(referee_can_task') < app.index('    wifi_start();')
-assert app.index('xTaskCreate(status_rgb_task') < app.index('    wifi_start();')
-assert app.index('xTaskCreate(controller_uart_task') < app.index('    wifi_start();')
+assert app.index('xTaskCreate(referee_can_task') < app.index('network = wifi_start();')
+assert app.index('xTaskCreate(status_rgb_task') < app.index('network = wifi_start();')
+assert app.index('xTaskCreate(controller_uart_task') < app.index('network = wifi_start();')
 
 fixture=r'''
 #include <assert.h>
@@ -22,8 +22,10 @@ fixture=r'''
 #include "app_referee_can.h"
 #include "power_client.h"
 #include "comm_selftest.h"
+#include "ota/robot_ota.h"
 #define portTICK_PERIOD_MS 1
 #define portMAX_DELAY 0
+#define pdPASS 1
 #define BOARD_BUTTON_GPIO 6
 #define BOARD_BUTTON_ACTIVE_LEVEL 1
 #define ESP_LOGI(...) ((void)0)
@@ -32,7 +34,11 @@ fixture=r'''
 static unsigned now, calls, profiles, paused, resumes;
 static uint8_t last_profile;
 static int s_referee_mutex;
-static uint8_t s_wifi_profile=2, s_motion;
+typedef struct {l431_event_t event; uint8_t sequence;} referee_persist_t;
+static int s_persist_ack;
+static int xQueueReceive(int q,void *item,unsigned wait){(void)q;(void)item;assert(wait==0);return 0;}
+void RefereeMatch_AckEvent(l431_event_t e,uint8_t s){(void)e;(void)s;assert(false);}
+static uint8_t s_wifi_profile=0, s_motion;
 static bool s_comm_test_active,s_comm_test_flash,s_controller_death_blocked,s_power_online;
 static uint8_t s_comm_test_result,s_comm_test_seen,s_comm_test_missing;
 static unsigned s_comm_test_runs,s_overheat_damage,s_outputs_pending,s_outputs_result,s_outputs_actual;
@@ -72,7 +78,7 @@ checks=r'''
 int main(void){
     CommSelftest_Init();
     if(!setjmp(done))referee_can_task(NULL);
-    assert(calls==6000 && watchdog_feeds==calls && profiles==1 && last_profile==2);
+    assert(calls==6000 && watchdog_feeds==calls && profiles==1 && last_profile==0);
     assert(paused==1 && resumes==1 && !s_comm_test_active);
     assert(comm_selftest.started==2000 && comm_selftest.completed==5000);
     assert(s_comm_test_result==1 && s_comm_test_seen==15 && !s_comm_test_missing);
@@ -81,8 +87,9 @@ int main(void){
 '''
 with tempfile.TemporaryDirectory() as d:
     p=Path(d)
+    (p/'sdkconfig.h').write_text('#define CONFIG_ROBOT_OTA_ENABLE 0\n',encoding='ascii')
     (p/'test.c').write_text(fixture+source[start:end]+checks,encoding='utf-8')
     subprocess.run(['gcc','-std=c11','-Wall','-Wextra','-Werror','-O2',
-                    '-I',str(root/'main'),'-I',str(root/'main/referee'),
+                    '-I',str(p),'-I',str(root/'main'),'-I',str(root/'main/referee'),
                     str(p/'test.c'),str(root/'main/referee/comm_selftest.c'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)

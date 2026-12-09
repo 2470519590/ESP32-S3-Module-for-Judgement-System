@@ -532,3 +532,14 @@ void xbox_ble_get_connected_address(uint8_t address[6])
     memcpy(address, s_connected_address, 6U);
     portEXIT_CRITICAL(&s_report_lock);
 }
+
+void xbox_ble_get_link(uint8_t address[6], bool *connected, uint32_t *age_ms)
+{
+    portENTER_CRITICAL(&s_report_lock);
+    memcpy(address, s_connected_address, 6U);
+    *connected = s_conn_handle != BLE_HS_CONN_HANDLE_NONE;
+    const bool have_report = s_have_report;
+    const int64_t report_time = s_report_time_us;
+    portEXIT_CRITICAL(&s_report_lock);
+    *age_ms = have_report ? (uint32_t)((esp_timer_get_time() - report_time) / 1000) : UINT32_MAX;
+}

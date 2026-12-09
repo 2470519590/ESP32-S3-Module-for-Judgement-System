@@ -10,6 +10,7 @@ typedef struct
   uint8_t node_id;
   uint8_t online;
   uint32_t last_rx_tick;
+  uint32_t status_replies, last_status_ms;
   uint32_t hit_event_count;
   uint32_t last_hit_sum_peak;
   uint16_t last_hit_force_01n;
@@ -93,6 +94,7 @@ typedef struct
   uint32_t armor_query_tx_count;
   uint32_t armor_query_tx_error_count;
   uint32_t last_rx_tick;
+  uint32_t gun_status_replies, gun_last_status_ms;
   uint32_t shot_count;
   /* CAN byte 4..5: speed in 0.1 m/s units; 0xFFFF means invalid. */
   uint16_t last_speed_deci_mps;
@@ -144,7 +146,16 @@ extern APP_RefereeCanMonitor_t referee_can_monitor;
 #define APP_REFEREE_CAN_MAINT_ENTER 1U
 #define APP_REFEREE_CAN_MAINT_EXIT 0U
 
-void APP_RefereeCan_Init(void);
+#define APP_REFEREE_CAN_FW_QUERY_ID 0x4E0U
+#define APP_REFEREE_CAN_FW_VERSION_ID 0x4E1U
+#define APP_REFEREE_CAN_SERIAL_QUERY_ID 0x4E2U
+#define APP_REFEREE_CAN_SERIAL_REPLY_ID 0x4E3U
+#define APP_REFEREE_CAN_IDENTITY_QUERY_ID 0x4E4U
+#define APP_REFEREE_CAN_IDENTITY_REPLY_ID 0x4E5U
+
+void APP_RefereeCan_Init(const char *firmware_version);
+void APP_RefereeCan_SetHashedSerial(const uint8_t serial[8]);
+void APP_RefereeCan_SendFirmwareVersion(void);
 void APP_RefereeCan_Task(uint32_t now_ms);
 uint8_t APP_RefereeCan_IsMaintenanceSilent(void);
 void APP_RefereeCan_RequestGunNetworkProfile(uint8_t profile);

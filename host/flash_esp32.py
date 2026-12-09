@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,10 +12,12 @@ import subprocess
 import sys
 import time
 
+import flash_history
+
 
 ROOT = Path(__file__).resolve().parents[1]
-NORMAL = ROOT / "build"
-EMERGENCY = ROOT / "build_emergency"
+NORMAL = ROOT / "build_ota_release"
+EMERGENCY = ROOT / "build_ota_emergency"
 
 
 def valid_port(value):
@@ -69,6 +72,9 @@ class Firmware:
         path, name = presets.get(selection, (Path(selection).expanduser().resolve(), "手选固件"))
         app_only = path.suffix.lower() == ".bin" and not path.is_dir()
         directory = NORMAL if app_only else path
+        variant = directory / "ota_variant.txt"
+        if variant.is_file() and variant.read_text(encoding="ascii").strip().endswith("-fault"):
+            raise ValueError("故障镜像只能从已验证的固件通过 OTA 试运行，不能用来建立 USB 首刷基线。")
         manifest = directory / "flasher_args.json"
         if not manifest.is_file():
             raise ValueError(f"没有找到 ESP-IDF 烧录清单：{manifest}。请先构建，或选择其他构建目录。")
@@ -83,6 +89,8 @@ class Firmware:
         app = path if app_only else directory / args["app"]["file"]
         check_app(app)
         if app_only:
+            if "otadata" in args:
+                raise ValueError("OTA 应用请用 host/ota_esp32.py；USB 安装或救援请选择完整构建目录。")
             table = (directory / args["partition-table"]["file"]).read_bytes()
             sizes = [int.from_bytes(entry[8:12], "little")
                      for start in range(0, len(table) - 31, 32)
@@ -125,12 +133,23 @@ def flash(python, firmware, port, baud, dry_run):
         print(subprocess.list2cmdline(command))
         return True
     started = time.monotonic()
+    factory_mac = None
     try:
-        ok = subprocess.run(command, cwd=firmware.directory).returncode == 0
+        with subprocess.Popen(command, cwd=firmware.directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, encoding="utf-8", errors="replace") as process:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                match = re.search(r"^\s*MAC:\s*([0-9a-fA-F:]{17})\s*$", line)
+                if match:
+                    factory_mac = match[1].replace(":", "")
+            ok = process.wait() == 0
     except OSError as error:
         print(f"{port} 无法启动 esptool：{error}", file=sys.stderr)
         ok = False
     print(f"\n{port} {'烧录成功' if ok else '烧录失败，请检查上方 esptool 输出'} · {time.monotonic()-started:.1f} 秒")
+    if ok and factory_mac:
+        serial = hashlib.sha256(bytes.fromhex(factory_mac)).hexdigest()[:16]
+        flash_history.record(serial, "USB")
     return ok
 
 

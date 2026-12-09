@@ -1,10 +1,12 @@
 #include <assert.h>
+#include "match_config.h"
 #include <stdio.h>
 #include <string.h>
 #include "referee_match.h"
 #include "app_referee_can.h"
 #include "app_armor_threshold.h"
 #include "power_client.h"
+#include "battery_client.h"
 
 static BSP_CanFrame_t rx[128], sent[4096];
 static unsigned rd, wr, tx;
@@ -39,8 +41,78 @@ static void event(l431_event_t type, uint8_t seq, void *ctx) {
 static void push(BSP_CanFrame_t f) { assert(wr - rd < 128); rx[wr++ % 128] = f; }
 static unsigned count(uint16_t id) { unsigned n=0; for(unsigned i=0;i<tx;i++) n+=sent[i].standard_id==id; return n; }
 static void run_match(uint32_t now) { for (unsigned i=0;i<8;i++) RefereeMatch_Task(now); }
+
+static void check_battery(void)
+{
+    APP_RefereeCan_Init("V1.0.0");
+    APP_RefereeCan_Task(0);
+    APP_RefereeCan_Task(999);
+    assert(count(0x370) == 1 && !BatteryClient_IsOnline(999));
+    APP_RefereeCan_Task(1000);
+    assert(count(0x370) == 2);
+
+    BSP_CanFrame_t telemetry = {.standard_id=0x371,.dlc=8,.data={0xDC,5,1,0x65,0x32,0xC8,0x50,0x7F}};
+    push(telemetry);
+    push((BSP_CanFrame_t){.standard_id=0x351,.dlc=1,.data={0x14}});
+    APP_RefereeCan_Task(1100);
+    assert(BatteryClient_IsOnline(1100) && battery_client.current_ma == 1500);
+    assert(battery_client.voltage_mv == 12600 && battery_client.temperature_half_c == 50);
+    assert(battery_client.state == 1 && battery_client.soh_half_pct == 200 && battery_client.soc_pct == 80);
+    assert(battery_client.quality == 127 && battery_client.fault_seen && battery_client.fault_mask == 0x14);
+    assert(!referee_can_monitor.gun_online && !PowerClient_Online(1100));
+    APP_RefereeCan_Task(2000);
+    assert(count(0x370) == 2);
+    telemetry.dlc = 7; push(telemetry);
+    APP_RefereeCan_Task(2100);
+    assert(!BatteryClient_IsOnline(2100) && count(0x370) == 3 && battery_client.fault_mask == 0x14);
+
+    telemetry = (BSP_CanFrame_t){.standard_id=0x371,.dlc=8,.data={0x18,0xFC,4,0,0xFE,0xFF,24,8}};
+    push(telemetry);
+    push((BSP_CanFrame_t){.standard_id=0x351,.dlc=1});
+    APP_RefereeCan_Task(2200);
+    assert(BatteryClient_IsOnline(2200) && battery_client.current_ma == -1000);
+    assert(!battery_client.voltage_mv && battery_client.temperature_half_c == -2);
+    assert(battery_client.low_soc && !battery_client.fault_mask);
+    assert(BatteryClient_ReportControl(BMC_REPORT_STOP, 2200));
+    assert(BatteryClient_ReportControl(BMC_REPORT_ONCE, 2200));
+    APP_RefereeCan_Task(5000);
+    assert(count(0x370) == 5 && !BatteryClient_IsOnline(5000));
+    assert(BatteryClient_SendReserved((const uint8_t[]){1,2,3,4}));
+    assert(sent[tx-1].standard_id == 0x372 && sent[tx-1].dlc == 4 && sent[tx-1].data[3] == 4);
+    tx = 0;
+}
+
 int main(void) {
-    APP_RefereeCan_Init();
+    check_battery();
+    APP_RefereeCan_Init("V1.0.0");
+    APP_RefereeCan_SendFirmwareVersion();
+    const uint8_t version[8] = {'V','1','.','0','.','0',0,0};
+    assert(tx == 1 && sent[0].standard_id == 0x4E1 && sent[0].dlc == 8);
+    assert(memcmp(sent[0].data, version, sizeof(version)) == 0);
+    push((BSP_CanFrame_t){.standard_id=0x4E0,.dlc=1});
+    push((BSP_CanFrame_t){.standard_id=0x4E0,.dlc=0});
+    APP_RefereeCan_Task(0);
+    assert(count(0x4E1) == 2 && sent[1].standard_id == 0x4E1 && sent[1].dlc == 8);
+    assert(memcmp(sent[1].data, version, sizeof(version)) == 0);
+    const uint8_t serial[8] = {0x17, 0xEF, 0x99, 0x53, 0x68, 0xB6, 0xEC, 0xB2};
+    APP_RefereeCan_SetHashedSerial(serial);
+    push((BSP_CanFrame_t){.standard_id=0x4E2,.dlc=1});
+    push((BSP_CanFrame_t){.standard_id=0x4E2,.dlc=0});
+    const unsigned serial_pos = tx;
+    APP_RefereeCan_Task(1);
+    assert(count(0x4E3) == 1 && sent[serial_pos].standard_id == 0x4E3 && sent[serial_pos].dlc == 8);
+    assert(memcmp(sent[serial_pos].data, serial, sizeof(serial)) == 0);
+    const BSP_CanFrame_t identity_query = {.standard_id=0x4E4,.dlc=8,.data={0,1,2,3,4,5,6,7}};
+    BSP_CanFrame_t short_query = identity_query;
+    short_query.dlc = 7;
+    push(short_query);
+    push(identity_query);
+    const unsigned identity_pos = tx;
+    APP_RefereeCan_Task(2);
+    const uint8_t identity_reply[8] = {0xeb,0xa1,0xc3,0x14,0xc8,0xaf,0xb9,0xcc};
+    assert(count(0x4E5) == 1 && sent[identity_pos].standard_id == 0x4E5 && sent[identity_pos].dlc == 8);
+    assert(memcmp(sent[identity_pos].data, identity_reply, sizeof(identity_reply)) == 0);
+    APP_RefereeCan_Init("V1.0.0"); tx=0;
     RefereeMatch_Init(&(l431_link_callbacks_t){.on_status=publish,.on_event=event});
     RefereeMatch_PowerOn(0); /* no server/network prerequisite */
     run_match(100); assert(status.hp==300 && status.alive);
@@ -94,19 +166,25 @@ int main(void) {
     assert(!RefereeMatch_Command(0xC1,0,0,0,0,6901));
     assert(power_client.outputs_value==3);
     /* Silent ACK must wait for prior TX, and no business TX while silent. */
+    APP_RefereeCan_SetHashedSerial(serial);
     push((BSP_CanFrame_t){.standard_id=0x110,.dlc=8,.data={0xA5,7,1}});
     idle=0; unsigned before=tx;
     APP_RefereeCan_Task(7000); assert(tx==before && APP_RefereeCan_IsMaintenanceSilent());
     push((BSP_CanFrame_t){.standard_id=0x133,.dlc=8,.data={1}});
+    push((BSP_CanFrame_t){.standard_id=0x4E0,.dlc=0});
+    push((BSP_CanFrame_t){.standard_id=0x4E2,.dlc=0});
+    push(identity_query);
     idle=1; APP_RefereeCan_Task(7001);
-    assert(tx==before+1 && sent[before].standard_id==0x111);
-    APP_RefereeCan_Task(17000); assert(tx==before+1);
+    assert(tx==before+2 && sent[before].standard_id==0x370 && sent[before].data[0]==0);
+    assert(sent[before+1].standard_id==0x111);
+    APP_RefereeCan_Task(17000); assert(tx==before+2);
     push((BSP_CanFrame_t){.standard_id=0x110,.dlc=8,.data={0xA5,8,0}});
     APP_RefereeCan_Task(17001);
-    assert(sent[before+1].standard_id==0x111 && !APP_RefereeCan_IsMaintenanceSilent());
+    assert(sent[before+2].standard_id==0x111 && !APP_RefereeCan_IsMaintenanceSilent());
+    assert(sent[before+3].standard_id==0x370 && sent[before+3].data[0]==1);
     unsigned gun=count(0x231); APP_RefereeCan_Task(17002); assert(count(0x231)==gun);
     /* Run the production frame parser, not a copy, for HIT deduplication. */
-    APP_RefereeCan_Init(); tx=0; rd=wr=0;
+    APP_RefereeCan_Init("V1.0.0"); tx=0; rd=wr=0;
     armor_enum_diag.nodes[0].node_id=1;
     armor_enum_diag.nodes[0].acked=1;
     armor_enum_diag.active_count=1;
@@ -137,7 +215,7 @@ int main(void) {
     assert(PowerClient_Online(2999) && !PowerClient_Online(3000));
     /* Old gun works unchanged. Ignore its display heat; duplicate/status/old
      * queued events cannot duplicate physical shots. */
-    APP_RefereeCan_Init(); tx=0; rd=wr=0;
+    APP_RefereeCan_Init("V1.0.0"); tx=0; rd=wr=0;
     push((BSP_CanFrame_t){.standard_id=0x232,.dlc=8,.data={100,0,0,0,120,0,0,200}});
     APP_RefereeCan_Task(1); assert(referee_can_monitor.shot_count==0);
     push((BSP_CanFrame_t){.standard_id=0x230,.dlc=8,.data={101,0,0,0,120,0,0,200}});
@@ -200,5 +278,20 @@ int main(void) {
     referee_can_monitor.armor_nodes[0].hit_event_count++;
     run_match(15030);assert(status.hp==240); /* 状态回调仍按100ms */
     run_match(15130);assert(status.hp==220); /* 新事件照常消费，旧事件未补算 */
+    APP_RefereeCan_Init("V1.0.0");
+    RefereeMatch_Init(&(l431_link_callbacks_t){.on_status=publish,.on_event=event});
+    RefereeMatch_BeginStartup(0);
+    referee_can_monitor.armor_nodes[0].uid[0]=9;
+    referee_can_monitor.armor_nodes[0].hit_event_count=40;
+    referee_can_monitor.shot_count=50;
+    assert(RefereeMatch_Command(0xC1,0,0,0,0,9999)==REFEREE_COMMAND_IGNORED);
+    assert(RefereeMatch_Command(0xC3,0,0,0,0,9999)==REFEREE_COMMAND_IGNORED);
+    run_match(9999);
+    assert(RefereeMatch_IsWarmingUp() && status.hp==300 && status.heat==0 && !status.shoot_enabled);
+    run_match(10000); run_match(10100);
+    assert(!RefereeMatch_IsWarmingUp() && status.hp==300 && status.heat==0 && status.shoot_enabled);
+    referee_can_monitor.armor_nodes[0].hit_event_count++;
+    referee_can_monitor.shot_count++;
+    run_match(10200); assert(status.hp==280 && status.heat>0);
     puts("CAN master: match/hit/overheat/no revival, pause preserves HP/heat without replay, output ACK, poll cadence: PASS");
 }

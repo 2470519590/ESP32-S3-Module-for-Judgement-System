@@ -752,12 +752,20 @@ def main() -> int:
     parser.add_argument("--robot-port", type=int, default=5006, help="ESP32 downlink UDP port")
     parser.add_argument("--watch", action="store_true",
                         help="print one receive summary per second; no interactive commands")
+    parser.add_argument("--ota", action="store_true", help="open the ESP32 wireless update menu")
     parser.add_argument("--penalty-log", type=Path,
                         default=Path(__file__).resolve().parents[1] / "logs" / "server" / "penalties.jsonl",
                         help="append cumulative overheat damage changes as UTF-8 JSONL")
     parser.add_argument("--ui-hz", type=float, default=10.0,
                         help="interactive UI refresh rate in Hz (default: 10; statistics remain 1-second windows)")
     args = parser.parse_args()
+    if args.ota:
+        import ota_lan
+        try:
+            ota_lan.main([])
+        except (ValueError, OSError, KeyError) as exc:
+            parser.exit(1, f"OTA：{exc}\n")
+        return 0
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.bind, args.port))

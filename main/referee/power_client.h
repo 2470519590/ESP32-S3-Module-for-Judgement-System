@@ -1,8 +1,12 @@
 #pragma once
 #include "bsp_can.h"
 
+/* Indices match the six periodic queries: probe, fault, status, chassis, accessory, buffer. */
+#define POWER_QUERY_COUNT 6U
+
 typedef struct {
     uint32_t last_rx_ms, replies, tx_failed;
+    uint32_t query_replies[POWER_QUERY_COUNT], query_last_ms[POWER_QUERY_COUNT];
     uint16_t voltage_mv[2], current_ma[2];
     uint32_t power_mw[2];
     uint16_t limit_w, capacity_dj, energy_dj;
@@ -19,6 +23,9 @@ typedef struct {
 } power_client_state_t;
 extern power_client_state_t power_client;
 void PowerClient_Init(void);
+#ifdef ESP_PLATFORM
+void PowerClient_StartUart(void);
+#endif
 uint8_t PowerClient_OnFrame(const BSP_CanFrame_t *frame, uint32_t now);
 void PowerClient_Task(uint32_t now);
 void PowerClient_Resume(uint32_t now);

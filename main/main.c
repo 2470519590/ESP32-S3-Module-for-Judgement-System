@@ -1,12 +1,14 @@
 #include <stdbool.h>
 #include <inttypes.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
+#include "esp_app_desc.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -14,6 +16,8 @@
 #include "esp_random.h"
 #include "esp_task_wdt.h"
 #include "esp_wifi.h"
+#include "esp_wifi_default.h"
+#include "psa/crypto.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "driver/rmt_encoder.h"
@@ -31,10 +35,19 @@
 #include "l431_link.h"
 #include "referee/referee_match.h"
 #include "referee/app_referee_can.h"
+#include "referee/battery_client.h"
 #include "referee/power_client.h"
 #include "referee/comm_selftest.h"
 #include "controller_motion.h"
 #include "xbox_ble.h"
+#include "ota/robot_ota.h"
+#if CONFIG_ROBOT_OTA_ENABLE
+#include <stdio.h>
+#include "esp_timer.h"
+#include "ota/vehicle_diag.h"
+static atomic_uint s_diag_uart_tx, s_diag_uart_errors, s_diag_server_rx, s_diag_server_last;
+atomic_bool vehicle_diag_active;
+#endif
 
 /* Keep older generated sdkconfig files buildable while configuration is regenerated. */
 #ifndef CONFIG_ROBOT_GAME2_WIFI_SSID
@@ -46,8 +59,8 @@
 #ifndef CONFIG_ROBOT_CHECKIN_WIFI_SSID
 #define CONFIG_ROBOT_CHECKIN_WIFI_SSID "evil rats crazily squeak"
 #endif
-static volatile uint8_t s_wifi_profile = 2U;
-static volatile int s_wifi_requested = -1;
+static volatile uint8_t s_wifi_profile = 0U;
+static atomic_int s_wifi_requested = -1;
 static volatile bool s_wifi_switching;
 static volatile bool s_wifi_connection_pending;
 static volatile bool s_wifi_profile_unconfigured;
@@ -65,8 +78,7 @@ static volatile uint8_t s_comm_test_result,s_comm_test_seen,s_comm_test_missing;
 static volatile uint32_t s_comm_test_runs;
 static const char *server_ip_current(void)
 {
-    (void)s_wifi_profile;
-    return CONFIG_ROBOT_SERVER_IP;
+    return s_wifi_profile == 2U ? CONFIG_ROBOT_CHECKIN_SERVER_IP : CONFIG_ROBOT_SERVER_IP;
 }
 
 #define WIFI_CONNECTED_BIT BIT0
@@ -111,8 +123,10 @@ static rmt_encoder_handle_t s_status_rgb_encoder;
 static bool s_status_rgb_ready;
 static bool s_fault_led_active;
 static uint8_t s_status_rgb_data[3];
+#if !CONFIG_ROBOT_OTA_BENCH_UART
 static uint16_t read_u16le(const uint8_t *data);
 static int8_t xbox_axis_to_i8(uint16_t value);
+#endif
 
 static const uint8_t s_status_rgb_profile_colors[3][3] = {
     {0U, 0U, STATUS_RGB_BRIGHTNESS},
@@ -241,6 +255,8 @@ static EventGroupHandle_t s_events;
 static SemaphoreHandle_t s_status_mutex;
 static QueueHandle_t s_event_queue;
 static QueueHandle_t s_downlink_queue;
+static QueueHandle_t s_persist_request, s_persist_ack;
+static atomic_bool s_clear_revive_pending;
 static SemaphoreHandle_t s_reliable_mutex;
 static SemaphoreHandle_t s_completed_mutex;
 static SemaphoreHandle_t s_identity_mutex;
@@ -278,6 +294,12 @@ static uint8_t robot_id_snapshot(void)
     xSemaphoreGive(s_identity_mutex);
     return robot_id;
 }
+
+typedef struct {
+    l431_event_t event;
+    uint8_t sequence;
+    robot_frame_type_t frame_type;
+} referee_persist_t;
 
 typedef struct {
     uint16_t hp;
@@ -367,12 +389,6 @@ static void clear_revive_requests(void)
     xSemaphoreGive(s_reliable_mutex);
 }
 
-static bool ack_referee_event(l431_event_t event, uint8_t sequence)
-{
-    RefereeMatch_AckEvent(event, sequence);
-    return true;
-}
-
 /* No peripheral sample at boot. Network registration/reporting still runs;
  * DEVICE_HEALTH describes availability separately from the cached values. */
 static robot_state_t s_state;
@@ -392,37 +408,27 @@ static void referee_on_status(const l431_status_t *status, void *context)
     xSemaphoreGive(s_status_mutex);
     if (status->alive) s_controller_death_blocked = false;
     else if (s_local_match_active) s_controller_death_blocked = true;
-    if (status->alive) {
-        bool removed = false;
-        xSemaphoreTake(s_reliable_mutex, portMAX_DELAY);
-        for (uint8_t i = 0; i < RELIABLE_EVENT_CAPACITY; ++i)
-            if (s_reliable_events[i].persisted.frame_type == ROBOT_FRAME_REVIVE_REQUEST) {
-                memset(&s_reliable_events[i], 0, sizeof(s_reliable_events[i]));
-                removed = true;
-            }
-        if (removed) (void)persist_reliable_events();
-        xSemaphoreGive(s_reliable_mutex);
-    }
+    if (status->alive) atomic_store(&s_clear_revive_pending, true);
     s_referee_ready = true;
 
 }
 
 static void referee_on_event(l431_event_t event, uint8_t sequence, void *context)
 {
-    bool accepted = false;
+    robot_frame_type_t reliable = 0;
     (void)context;
     switch (event) {
     /* Persist before acknowledging the native match queue.  This prevents an ESP32 reset in
      * the local-to-UDP handoff window from losing a death/revive event. */
     case L431_EVENT_DEATH:
         /* 事件可能在START后补发；控制权限只跟随当前本地状态。 */
-        accepted = enqueue_reliable_event(ROBOT_FRAME_DEATH, sequence);
+        reliable = ROBOT_FRAME_DEATH;
         break;
     case L431_EVENT_REVIVE:
-        accepted = enqueue_reliable_event(ROBOT_FRAME_REVIVE, sequence);
+        reliable = ROBOT_FRAME_REVIVE;
         break;
     case L431_EVENT_REVIVE_REQUEST:
-        accepted = enqueue_reliable_event(ROBOT_FRAME_REVIVE_REQUEST, sequence);
+        reliable = ROBOT_FRAME_REVIVE_REQUEST;
         break;
     case L431_EVENT_HIT:
         if (robot_id_snapshot() != 0U) (void)robot_network_publish_hit(0);
@@ -441,8 +447,10 @@ static void referee_on_event(l431_event_t event, uint8_t sequence, void *context
         break;
     default: break;
     }
-    if (accepted && !ack_referee_event(event, sequence))
-        ESP_LOGW(TAG, "Cannot acknowledge referee event 0x%02X seq=%u", event, sequence);
+    if (reliable) {
+        const referee_persist_t work = {event, sequence, reliable};
+        xQueueOverwrite(s_persist_request, &work);
+    }
 }
 
 static bool watch_current_task(void)
@@ -461,6 +469,9 @@ static void referee_can_task(void *arg)
     while (true) {
         const uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
         xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+        referee_persist_t ack;
+        if (xQueueReceive(s_persist_ack, &ack, 0) == pdPASS)
+            RefereeMatch_AckEvent(ack.event, ack.sequence);
         CommSelftest_Button(now,
             gpio_get_level(BOARD_BUTTON_GPIO)==BOARD_BUTTON_ACTIVE_LEVEL);
         if(comm_selftest.active && !s_comm_test_active){
@@ -499,6 +510,7 @@ static void referee_can_task(void *arg)
                 (void)queue_event(power_online ? ROBOT_FRAME_REFEREE_LINK_UP : ROBOT_FRAME_REFEREE_LINK_DOWN, 0U);
         }
         xSemaphoreGive(s_referee_mutex);
+        RobotOta_TaskProgress(OTA_TASK_CAN);
         if (watched) (void)esp_task_wdt_reset();
         vTaskDelay(1);
     }
@@ -731,7 +743,7 @@ static uint8_t execute_referee_command(uint8_t command, uint32_t transaction_id,
         xSemaphoreGive(s_status_mutex);
     }
     if (result == 0U && (command == 0xC1U || command == 0xC2U))
-        clear_revive_requests();
+        atomic_store(&s_clear_revive_pending, true);
     xSemaphoreGive(s_referee_mutex);
     return result;
 }
@@ -747,6 +759,7 @@ static void downlink_command_task(void *arg)
     struct sockaddr_in power_peer = {0};
     (void)arg;
     while (true) {
+        RobotOta_TaskProgress(OTA_TASK_DOWNLINK);
         if (sock < 0) sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
         if (power_waiting) {
             xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
@@ -774,15 +787,21 @@ static void downlink_command_task(void *arg)
                 result = execute_referee_command(0xC1U, work.transaction_id, 0U, 0U, 0U, 0U);
             } else if (work.frame_type == ROBOT_FRAME_FORCE_POWER_OFF ||
                 work.frame_type == ROBOT_FRAME_FORCE_POWER_ON) {
+                bool superseded = false;
+                struct sockaddr_in old_peer;
+                uint8_t old_type = 0;
+                uint32_t old_tx = 0;
                 xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
-                if (REFEREE_EMERGENCY_MODE || RefereeMatch_IsPaused()) {
+                if (REFEREE_EMERGENCY_MODE || RefereeMatch_IsPaused() || RefereeMatch_IsWarmingUp()) {
                     result = REFEREE_COMMAND_IGNORED;
-                    ESP_LOGW(TAG, "Emergency: server power command 0x%02X ignored", work.frame_type);
+                    ESP_LOGW(TAG, "Server power command 0x%02X ignored", work.frame_type);
                 } else {
                     if (power_tx != work.transaction_id || power_type != work.frame_type) {
                         if (power_waiting) {
-                            send_server_ack(sock, &power_peer, power_type, power_tx, 1U);
-                            remember_completed_downlink(power_type, power_tx, 1U);
+                            superseded = true;
+                            old_peer = power_peer;
+                            old_type = power_type;
+                            old_tx = power_tx;
                         }
                         RefereeMatch_ForcePower(work.frame_type == ROBOT_FRAME_FORCE_POWER_ON);
                         power_tx = work.transaction_id; power_type = work.frame_type;
@@ -794,6 +813,10 @@ static void downlink_command_task(void *arg)
                              power_client.outputs_result == 0U ? 0U : 1U;
                 }
                 xSemaphoreGive(s_referee_mutex);
+                if (superseded) {
+                    remember_completed_downlink(old_type, old_tx, 1U);
+                    send_server_ack(sock, &old_peer, old_type, old_tx, 1U);
+                }
             } else {
                 result = execute_referee_command(work.referee_command, work.transaction_id, work.hp,
                                                work.node, work.profile, work.threshold);
@@ -1025,6 +1048,12 @@ static void handle_server_datagram(int sock, const uint8_t *data, size_t length,
     if (length < 4U || data[0] != 0x54U || data[1] != 0x52U ||
         data[2] != ROBOT_PROTOCOL_VERSION) return;
 
+#if CONFIG_ROBOT_OTA_ENABLE
+    if (VehicleDiag_Active()) {
+        atomic_store_explicit(&s_diag_server_last, (unsigned)(esp_timer_get_time() / 1000), memory_order_relaxed);
+        atomic_fetch_add_explicit(&s_diag_server_rx, 1U, memory_order_relaxed);
+    }
+#endif
 
     if (data[3] == ROBOT_FRAME_ACK) {
         robot_network_on_server_datagram(data, length);
@@ -1185,6 +1214,12 @@ static void robot_send_task(void *arg)
     uint8_t last_motion = 0xFFU, motion_sequence = 0U, threshold_slot = 0U;
 
     while (true) {
+        RobotOta_TaskProgress(OTA_TASK_UDP_TX);
+        if (atomic_exchange(&s_clear_revive_pending, false)) clear_revive_requests();
+        referee_persist_t work;
+        if (xQueueReceive(s_persist_request, &work, 0) == pdPASS &&
+            enqueue_reliable_event(work.frame_type, work.sequence))
+            xQueueOverwrite(s_persist_ack, &work);
         server.sin_addr.s_addr = inet_addr(server_ip_current());
         if (!(xEventGroupGetBits(s_events) & WIFI_CONNECTED_BIT)) {
             if (sock >= 0) {
@@ -1312,6 +1347,7 @@ static void robot_receive_task(void *arg)
     };
 
     while (true) {
+        RobotOta_TaskProgress(OTA_TASK_UDP_RX);
         if (!(xEventGroupGetBits(s_events) & WIFI_CONNECTED_BIT)) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
@@ -1340,6 +1376,7 @@ static void robot_receive_task(void *arg)
         ESP_LOGI(TAG, "Listening for server UDP downlink on port %d",
                  CONFIG_ROBOT_LISTEN_PORT);
         while (xEventGroupGetBits(s_events) & WIFI_CONNECTED_BIT) {
+            RobotOta_TaskProgress(OTA_TASK_UDP_RX);
             uint8_t data[DOWNLINK_BUFFER_SIZE];
             struct sockaddr_in peer = {0};
             socklen_t peer_length = sizeof(peer);
@@ -1361,7 +1398,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         xEventGroupSetBits(s_events, WIFI_STARTED_BIT);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_STOP) {
         s_wifi_stable = false;
-        xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
+        xEventGroupClearBits(s_events, WIFI_STARTED_BIT | WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
         xEventGroupSetBits(s_events, WIFI_STOPPED_BIT);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *event = data;
@@ -1388,52 +1425,65 @@ static bool wifi_target_connected(const char *ssid)
         esp_netif_get_ip_info(s_wifi_netif, &ip) == ESP_OK && ip.ip.addr != 0U;
 }
 
-static void wifi_set_station_config(const char *ssid, const char *password)
+static const char *const wifi_profile_ssids[] = {
+    CONFIG_ROBOT_WIFI_SSID, CONFIG_ROBOT_GAME2_WIFI_SSID, CONFIG_ROBOT_CHECKIN_WIFI_SSID,
+};
+
+static esp_err_t wifi_set_station_config(const char *ssid, const char *password)
 {
     wifi_config_t wifi = {0};
     strlcpy((char *)wifi.sta.ssid, ssid, sizeof(wifi.sta.ssid));
     strlcpy((char *)wifi.sta.password, password, sizeof(wifi.sta.password));
     wifi.sta.scan_method = WIFI_FAST_SCAN;
     wifi.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi));
+    return esp_wifi_set_config(WIFI_IF_STA, &wifi);
 }
 
-static void wifi_start(void)
+static esp_err_t wifi_start(void)
 {
-    s_events = xEventGroupCreate();
-    s_wifi_netif = esp_netif_create_default_wifi_sta();
-    configASSERT(s_wifi_netif != NULL);
+    esp_netif_config_t netif_config = ESP_NETIF_DEFAULT_WIFI_STA();
+    s_wifi_netif = esp_netif_new(&netif_config);
+    if (!s_wifi_netif) return ESP_ERR_NO_MEM;
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                               wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                               wifi_event_handler, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP,
-                                               wifi_event_handler, NULL));
-
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    wifi_set_station_config(CONFIG_ROBOT_CHECKIN_WIFI_SSID, CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD);
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    esp_err_t err = esp_netif_attach_wifi_station(s_wifi_netif);
+    if (err == ESP_OK) err = esp_wifi_set_default_wifi_sta_handlers();
+    if (err == ESP_OK) err = esp_wifi_init(&cfg);
+    if (err == ESP_OK) err = esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event_handler, NULL);
+    if (err == ESP_OK) err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event_handler, NULL);
+    if (err == ESP_OK) err = esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifi_event_handler, NULL);
+    if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) err = esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    if (err == ESP_OK) {
+        const bool checkin = s_wifi_profile == 2U;
+        err = wifi_set_station_config(wifi_profile_ssids[s_wifi_profile],
+                                      checkin ? CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD : CONFIG_ROBOT_WIFI_PASSWORD);
+    }
+    if (err == ESP_OK) err = esp_wifi_set_ps(WIFI_PS_NONE);
+    return err;
 }
 
 static bool wifi_switch_station(const char *ssid, const char *password)
 {
     s_wifi_switching = true;
     s_wifi_stable = false;
-    xEventGroupClearBits(s_events, WIFI_STOPPED_BIT | WIFI_CONNECTED_BIT);
+    xEventGroupClearBits(s_events, WIFI_STOPPED_BIT);
     esp_err_t error = esp_wifi_stop();
-    if (error != ESP_OK || !(xEventGroupWaitBits(s_events, WIFI_STOPPED_BIT,
-            pdTRUE, pdFALSE, pdMS_TO_TICKS(2000U)) & WIFI_STOPPED_BIT)) {
-        ESP_LOGE(TAG, "Wi-Fi stop failed or timed out: %s", esp_err_to_name(error));
+    if (error == ESP_OK && !(xEventGroupWaitBits(s_events, WIFI_STOPPED_BIT,
+            pdTRUE, pdFALSE, pdMS_TO_TICKS(2000U)) & WIFI_STOPPED_BIT)) error = ESP_ERR_TIMEOUT;
+    if (error != ESP_OK && error != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGE(TAG, "Wi-Fi stop failed: %s", esp_err_to_name(error));
         s_wifi_switching = false;
         return false;
     }
     /* STOP is the barrier for the old association's queued events. */
     xEventGroupClearBits(s_events, WIFI_STARTED_BIT | WIFI_DISCONNECTED_BIT |
                                   WIFI_GOT_IP_BIT | WIFI_CONNECTED_BIT);
-    wifi_set_station_config(ssid, password);
+    error = wifi_set_station_config(ssid, password);
+    if (error != ESP_OK) {
+        ESP_LOGE(TAG, "Wi-Fi profile config rejected: %s", esp_err_to_name(error));
+        s_wifi_switching = false;
+        return false;
+    }
     error = esp_wifi_start();
     s_wifi_switching = false;
     if (error != ESP_OK) ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(error));
@@ -1447,13 +1497,12 @@ static void wifi_profile_task(void *arg)
     bool started = false;
     (void)arg;
     esp_err_t initial = esp_wifi_start();
+    s_wifi_retry_due = xTaskGetTickCount() + pdMS_TO_TICKS(1000U);
     if (initial != ESP_OK) ESP_LOGE(TAG, "Wi-Fi start: %s; worker retries", esp_err_to_name(initial));
     while (true) {
-        const char *ssids[] = {CONFIG_ROBOT_WIFI_SSID, CONFIG_ROBOT_GAME2_WIFI_SSID,
-                              CONFIG_ROBOT_CHECKIN_WIFI_SSID};
-        int requested = s_wifi_requested;
+        const char *const *ssids = wifi_profile_ssids;
+        int requested = atomic_exchange(&s_wifi_requested, -1);
         if (requested >= 0) {
-            s_wifi_requested = -1;
             if (requested < 3 && ssids[requested][0] != '\0' && requested != s_wifi_profile) {
                 /* Publish the selected color before changing the network. */
                 s_wifi_stable = false;
@@ -1463,7 +1512,10 @@ static void wifi_profile_task(void *arg)
                 const char *password = requested == 2 ? CONFIG_ROBOT_CHECKIN_WIFI_PASSWORD
                                                       : CONFIG_ROBOT_WIFI_PASSWORD;
                 if (!wifi_switch_station(ssids[requested], password)) {
+                    /* Profile index has not changed. If the driver stopped before set_config
+                     * failed, the worker restarts the previously configured profile. */
                     s_wifi_connection_pending = false;
+                    s_wifi_profile_unconfigured = false;
                     status_rgb_set_profile(s_wifi_profile);
                     vTaskDelay(pdMS_TO_TICKS(50U));
                     continue;
@@ -1487,10 +1539,11 @@ static void wifi_profile_task(void *arg)
             }
         }
         TickType_t now = xTaskGetTickCount();
-        EventBits_t events = xEventGroupWaitBits(s_events,
-            WIFI_STARTED_BIT | WIFI_DISCONNECTED_BIT, pdTRUE, pdFALSE, 0);
-        if (events & WIFI_STARTED_BIT) {
-            started = true;
+        const bool driver_started = (xEventGroupGetBits(s_events) & WIFI_STARTED_BIT) != 0;
+        EventBits_t events = xEventGroupWaitBits(s_events, WIFI_DISCONNECTED_BIT,
+                                                pdTRUE, pdFALSE, 0);
+        if (started != driver_started) {
+            started = driver_started;
             connecting = false;
             s_wifi_retry_due = now;
         }
@@ -1504,10 +1557,13 @@ static void wifi_profile_task(void *arg)
             if (error != ESP_OK)
                 ESP_LOGW(TAG, "Wi-Fi restart: %s", esp_err_to_name(error));
         }
+        if (started) RobotOta_TaskProgress(OTA_TASK_WIFI);
         bool connected = wifi_target_connected(ssids[s_wifi_profile]);
         if (connected && !s_wifi_profile_unconfigured) {
-            if (!s_wifi_stable)
+            if (!s_wifi_stable) {
+                RobotOta_SetConnectedWifiProfile(s_wifi_profile);
                 ESP_LOGI(TAG, "Wi-Fi ready profile=%u SSID=%s", s_wifi_profile, ssids[s_wifi_profile]);
+            }
             s_wifi_connection_pending = false;
             s_wifi_stable = true;
             xEventGroupSetBits(s_events, WIFI_CONNECTED_BIT);
@@ -1562,6 +1618,7 @@ static void wifi_profile_task(void *arg)
     }
 }
 
+#if !CONFIG_ROBOT_OTA_BENCH_UART
 static bool controller_selection_safe(const uint8_t report[16])
 {
     /* A Wi-Fi gesture is accepted only while the controller has no movement,
@@ -1606,7 +1663,7 @@ static void wifi_gesture(uint8_t dpad, bool fresh, bool controller_safe)
     if (selecting && commit_armed && (int32_t)(now - commit_due) >= 0) {
         s_status_rgb_profile = down_mod;
         s_wifi_stable = false;
-        s_wifi_requested = down_mod;
+        atomic_store(&s_wifi_requested, down_mod);
         s_wifi_selecting = false;
         up_count = 0U;
         selecting = false;
@@ -1711,7 +1768,18 @@ static void controller_uart_task(void *arg)
             frame.dpad = report[12]; frame.buttons_1 = report[13]; frame.buttons_2 = report[14];
         }
         frame.crc8 = crc8_atm((const uint8_t *)&frame, sizeof(frame) - 1U);
+#if CONFIG_ROBOT_OTA_ENABLE
+        const int written = uart_write_bytes(UART_NUM_0, &frame, sizeof(frame));
+        if (written == (int)sizeof(frame)) RobotOta_TaskProgress(OTA_TASK_UART);
+        if (VehicleDiag_Active()) {
+            if (written == (int)sizeof(frame))
+                atomic_fetch_add_explicit(&s_diag_uart_tx, 1U, memory_order_relaxed);
+            else
+                atomic_fetch_add_explicit(&s_diag_uart_errors, 1U, memory_order_relaxed);
+        }
+#else
         (void)uart_write_bytes(UART_NUM_0, &frame, sizeof(frame));
+#endif
         if (watched) (void)esp_task_wdt_reset();
         vTaskDelayUntil(&last, pdMS_TO_TICKS(10));
     }
@@ -1725,10 +1793,168 @@ static bool uart_reservation_start(void)
              CONTROLLER_UART_TX_GPIO, CONTROLLER_UART_RX_GPIO);
     return ready;
 }
+#endif
+
+#if CONFIG_ROBOT_OTA_ENABLE
+void VehicleDiag_Stop(void)
+{
+    atomic_store_explicit(&vehicle_diag_active, false, memory_order_relaxed);
+}
+
+void VehicleDiag_Start(void)
+{
+    xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+    referee_can_monitor.gun_status_replies = 0;
+    for (unsigned i = 0; i < APP_ARMOR_ENUM_NODE_COUNT; ++i)
+        referee_can_monitor.armor_nodes[i].status_replies = 0;
+    memset(power_client.query_replies, 0, sizeof(power_client.query_replies));
+    atomic_store_explicit(&s_diag_uart_tx, 0, memory_order_relaxed);
+    atomic_store_explicit(&s_diag_uart_errors, 0, memory_order_relaxed);
+    atomic_store_explicit(&s_diag_server_rx, 0, memory_order_relaxed);
+    atomic_store_explicit(&vehicle_diag_active, true, memory_order_relaxed);
+    xSemaphoreGive(s_referee_mutex);
+}
+
+static uint32_t observed_age(uint32_t now, uint32_t stamp, uint32_t count)
+{
+    return count ? now - stamp : UINT32_MAX;
+}
+
+#ifdef REFEREE_FSK_OTA_BENCH
+#include "ota_capture.h"
+#endif
+int VehicleDiag_Format(char *json, size_t capacity)
+{
+#ifdef REFEREE_FSK_OTA_BENCH
+    return FskOta_Format(json, capacity);
+#endif
+    APP_RefereeCanMonitor_t can;
+    power_client_state_t power;
+    BatteryClientState battery;
+    comm_selftest_t selftest;
+    uint8_t assigned = 0;
+
+    xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
+    const uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    can = referee_can_monitor;
+    power = power_client;
+    battery = battery_client;
+    const unsigned battery_online = BatteryClient_IsOnline(now);
+    selftest = comm_selftest;
+    for (unsigned i = 0; i < APP_ARMOR_ENUM_NODE_COUNT; ++i)
+        if (APP_ArmorEnum_IsNodeAssigned(i + 1U)) assigned |= 1U << i;
+    const unsigned can_ready = bsp_can_diagnostics.ready;
+    const unsigned can_state = bsp_can_diagnostics.last_error_code;
+    const unsigned can_health = BSP_Can_GetHealth();
+    const uint32_t can_rx = bsp_can_diagnostics.rx_count;
+    const uint32_t can_drop = bsp_can_diagnostics.rx_drop_count;
+    const uint32_t can_error = bsp_can_diagnostics.error_count;
+    const uint32_t bus_off = bsp_can_diagnostics.bus_off_count;
+    const uint32_t recover = bsp_can_diagnostics.recovery_count;
+    const unsigned silent = APP_RefereeCan_IsMaintenanceSilent();
+    xSemaphoreGive(s_referee_mutex);
+
+    const char *mac_format = "%02X%02X%02X%02X%02X%02X";
+    char mac[13];
+    uint8_t address[6];
+    bool connected;
+    uint32_t report_age;
+    xbox_ble_get_link(address, &connected, &report_age);
+    snprintf(mac, sizeof(mac), mac_format, address[0], address[1], address[2], address[3], address[4], address[5]);
+    wifi_ap_record_t ap;
+    const int rssi = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
+    const uint32_t server_count = atomic_load_explicit(&s_diag_server_rx, memory_order_relaxed);
+    const uint32_t server_time = atomic_load_explicit(&s_diag_server_last, memory_order_relaxed);
+    const uint32_t uptime = (uint32_t)(esp_timer_get_time() / 1000);
+    const unsigned control = (s_controller_death_blocked ? 1U : 0U) |
+        (s_controller_match_ended ? 2U : 0U) | (s_comm_test_active ? 4U : 0U);
+
+    int len = snprintf(json, capacity,
+        "{\"v\":1,\"id\":%u,\"up\":%" PRIu32 ",\"wifi\":[%u,%d],"
+        "\"srv\":[%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
+        "\"ble\":[%u,\"%s\",%" PRIu32 "],\"uart\":[%u,%u,%u,%u],"
+        "\"can\":[%u,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%" PRIu32 "],"
+        "\"gun\":[%" PRIu32 ",%" PRIu32 ",%u,%u,%" PRIu32 ",%u],"
+        "\"power\":[%u,%u,%u,%u,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%u,%u,%u],"
+        "\"test\":[%u,%u,%u,%" PRIu32 "],\"need\":%u,\"enum\":%u,\"arm\":[",
+        (unsigned)robot_id_snapshot(), uptime, s_wifi_profile + 1U, rssi,
+        observed_age(uptime, server_time, server_count), server_count, s_udp_send_failures,
+        (unsigned)connected, mac, report_age,
+        (unsigned)CONFIG_ROBOT_REFEREE_UART_BAUD, atomic_load_explicit(&s_diag_uart_tx, memory_order_relaxed),
+        atomic_load_explicit(&s_diag_uart_errors, memory_order_relaxed), control,
+        can_ready, can_state, can_health, silent, can_rx, can_drop, can_error, bus_off, recover,
+        observed_age(now, can.gun_last_status_ms, can.gun_status_replies), can.gun_status_replies,
+        (unsigned)can.strong_fault_mask, (unsigned)can.weak_fault_mask,
+        can.shot_count, (unsigned)can.last_speed_deci_mps,
+        (unsigned)power.status[0], (unsigned)power.status[1], (unsigned)power.status[6],
+        (unsigned)power.voltage_mv[0], (unsigned)power.current_ma[0], (unsigned)power.voltage_mv[1],
+        (unsigned)power.current_ma[1], power.power_mw[0], power.power_mw[1],
+        (unsigned)power.limit_w, (unsigned)power.energy_dj, (unsigned)power.capacity_dj,
+        (unsigned)selftest.active, (unsigned)selftest.result, (unsigned)selftest.missing, selftest.runs,
+        APP_ARMOR_EXPECTED_COUNT, (unsigned)can.armor_enum_ready);
+    if (len < 0 || (size_t)len >= capacity) return -1;
+    for (unsigned i = 0; i < APP_ARMOR_ENUM_NODE_COUNT; ++i) {
+        const APP_ArmorNodeMonitor_t *node = &can.armor_nodes[i];
+        const uint8_t *u = node->uid;
+        const int n = snprintf(json + len, capacity - len,
+            "%s[%u,%u,\"%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\",%" PRIu32
+            ",%" PRIu32 ",%u,%u,%u,%" PRIu32 "]", i ? "," : "", i + 1U, (assigned >> i) & 1U,
+            u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11],
+            observed_age(now, node->last_status_ms, node->status_replies), node->status_replies,
+            (unsigned)node->fault_flags, (unsigned)node->temperature_fault_flags, (unsigned)node->can_health,
+            node->hit_event_count);
+        if (n < 0 || (size_t)n >= capacity - len) return -1;
+        len += n;
+    }
+    int n = snprintf(json + len, capacity - len, "],\"p\":[");
+    if (n < 0 || (size_t)n >= capacity - len) return -1;
+    len += n;
+    for (unsigned i = 0; i < POWER_QUERY_COUNT; ++i) {
+        n = snprintf(json + len, capacity - len, "%s[%" PRIu32 ",%" PRIu32 "]", i ? "," : "",
+            observed_age(now, power.query_last_ms[i], power.query_replies[i]), power.query_replies[i]);
+        if (n < 0 || (size_t)n >= capacity - len) return -1;
+        len += n;
+    }
+    n = snprintf(json + len, capacity - len,
+        "],\"bmc\":[%u,%" PRIu32 ",%d,%u,%d,%u,%u,%u,%u,%u,%u,%u]}",
+        battery_online, observed_age(now, battery.last_data_ms, battery.data_seen),
+        (int)battery.current_ma, (unsigned)battery.voltage_mv, (int)battery.temperature_half_c,
+        (unsigned)battery.soh_half_pct, (unsigned)battery.soc_pct, (unsigned)battery.state,
+        (unsigned)battery.low_soc, (unsigned)battery.quality, (unsigned)battery.fault_seen,
+        (unsigned)battery.fault_mask);
+    return n < 0 || (size_t)n >= capacity - len ? -1 : len + n;
+}
+#endif
+
+static void init_can_serial(void)
+{
+    uint8_t factory_mac[6];
+    uint8_t hash[32];
+    size_t hash_len;
+    /* ESP-IDF initializes PSA Crypto before app_main. */
+    if (esp_efuse_mac_get_default(factory_mac) == ESP_OK &&
+        psa_hash_compute(PSA_ALG_SHA_256, factory_mac, sizeof(factory_mac), hash,
+                         sizeof(hash), &hash_len) == PSA_SUCCESS) {
+        APP_RefereeCan_SetHashedSerial(hash);
+        RobotOta_SetSerial(hash);
+    } else {
+        ESP_LOGE(TAG, "Cannot compute ESP32 hashed serial");
+    }
+}
 
 void app_main(void)
 {
+    const char *firmware_version = esp_app_get_description()->version;
+    ESP_LOGI(TAG, "Firmware version: %s", firmware_version);
     const esp_reset_reason_t reset_reason = esp_reset_reason();
+    RobotOta_PrepareTrial();
+    board_button_init();
+    const bool button_held = gpio_get_level(BOARD_BUTTON_GPIO) == BOARD_BUTTON_ACTIVE_LEVEL;
+    esp_err_t storage = nvs_flash_init();
+    if (storage != ESP_OK)
+        ESP_LOGE(TAG, "NVS unavailable: %s; RAM business/network continue, persistence cannot be guaranteed",
+                 esp_err_to_name(storage));
+    s_wifi_profile = RobotOta_BootWifiProfile(button_held ? 2U : 0U);
     s_fault_led_active = fault_led_for_reset(reset_reason);
     s_status_rgb_mutex = xSemaphoreCreateMutex();
     configASSERT(s_status_rgb_mutex != NULL);
@@ -1737,55 +1963,74 @@ void app_main(void)
     xTaskCreate(status_rgb_task, "status_rgb", 2048, NULL, 2, NULL);
     if (s_fault_led_active) ESP_LOGE(TAG, "Previous boot fault: reset reason=%d", (int)reset_reason);
 
-    esp_err_t storage = nvs_flash_init();
-    if (storage != ESP_OK)
-        ESP_LOGE(TAG, "NVS unavailable: %s; RAM business/network continue, persistence cannot be guaranteed",
-                 esp_err_to_name(storage));
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_err_t network = esp_netif_init();
+    if (network == ESP_OK) network = esp_event_loop_create_default();
 
     load_assignment();
-    ESP_ERROR_CHECK(esp_read_mac(s_device_mac, ESP_MAC_WIFI_STA));
+    esp_err_t mac = esp_read_mac(s_device_mac, ESP_MAC_WIFI_STA);
+    if (network == ESP_OK) network = mac;
 
     s_status_mutex = xSemaphoreCreateMutex();
     s_referee_mutex = xSemaphoreCreateMutex();
     s_event_queue = xQueueCreate(EVENT_QUEUE_LENGTH, sizeof(pending_event_t));
     s_downlink_queue = xQueueCreate(4, sizeof(downlink_command_t));
+    s_persist_request = xQueueCreate(1, sizeof(referee_persist_t));
+    s_persist_ack = xQueueCreate(1, sizeof(referee_persist_t));
+    s_events = xEventGroupCreate();
     s_reliable_mutex = xSemaphoreCreateMutex();
     s_completed_mutex = xSemaphoreCreateMutex();
     s_identity_mutex = xSemaphoreCreateMutex();
     configASSERT(s_status_mutex != NULL && s_referee_mutex != NULL && s_event_queue != NULL &&
-                 s_downlink_queue != NULL &&
+                 s_downlink_queue != NULL && s_events != NULL &&
+                 s_persist_request != NULL && s_persist_ack != NULL &&
                  s_reliable_mutex != NULL && s_completed_mutex != NULL &&
                  s_identity_mutex != NULL);
 
-    board_button_init();
-    bool uart_ready = uart_reservation_start();
-    APP_RefereeCan_Init();
+    bool startup_ok = true;
+    uint32_t expected_tasks = (1U << OTA_TASK_WIFI) | (1U << OTA_TASK_UDP_TX) |
+                              (1U << OTA_TASK_UDP_RX) | (1U << OTA_TASK_DOWNLINK);
+#if !CONFIG_ROBOT_OTA_BENCH_UART && !defined(REFEREE_FSK_OTA_BENCH)
+    const bool uart_ready = uart_reservation_start();
+#endif
+    APP_RefereeCan_Init(firmware_version);
+    PowerClient_StartUart();
+    init_can_serial();
     RefereeMatch_Init(&(l431_link_callbacks_t){
         .on_status = referee_on_status,
         .on_event = referee_on_event,
         .on_threshold = referee_on_threshold,
     });
-    RefereeMatch_PowerOn((uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
+    RefereeMatch_BeginStartup(0U);
     s_local_match_active = true;
     robot_network_set_status(ROBOT_HP_MAX, true, true);
-    ESP_LOGW(TAG, "Match starts at power-on; emergency=%u; START interval=%u ms",
+    ESP_LOGW(TAG, "Match starts after 10 s boot warm-up; emergency=%u; START interval=%u ms",
              (unsigned)REFEREE_EMERGENCY_MODE,
              REFEREE_EMERGENCY_MODE ? (unsigned)REFEREE_START_INTERVAL_MS : 0U);
 #if !CONFIG_ROBOT_TEST_MODE
+    expected_tasks |= 1U << OTA_TASK_CAN;
     CommSelftest_Init();
-    (void)BSP_Can_Init();
-    xTaskCreate(referee_can_task, "referee_can", 6144, NULL, 5, NULL);
+    const bool can_ready = BSP_Can_Init();
+    if (can_ready) APP_RefereeCan_SendFirmwareVersion();
+    startup_ok = xTaskCreate(referee_can_task, "referee_can", 6144, NULL, 5, NULL) == pdPASS && can_ready;
 #endif
-    if (uart_ready) xTaskCreate(controller_uart_task, "controller_uart", 2048, NULL, 5, NULL);
-    /* Local CAN/button/LED/control paths run before Wi-Fi initialization. */
-    wifi_start();
+#ifdef REFEREE_FSK_OTA_BENCH
+    startup_ok = FskOta_Start() && startup_ok;
+#elif !CONFIG_ROBOT_OTA_BENCH_UART
+    expected_tasks |= 1U << OTA_TASK_UART;
+    startup_ok = uart_ready &&
+        xTaskCreate(controller_uart_task, "controller_uart", 2048, NULL, 5, NULL) == pdPASS && startup_ok;
+#endif
     xbox_ble_start();
-    xTaskCreate(wifi_profile_task, "wifi_profile", 3072, NULL, 4, NULL);
-    xTaskCreate(robot_send_task, "robot_udp", 3072, NULL, 4, NULL);
-    xTaskCreate(robot_receive_task, "robot_udp_rx", 3072, NULL, 4, NULL);
-    xTaskCreate(downlink_command_task, "robot_downlink", 3072, NULL, 4, NULL);
+    /* Local CAN/button/LED/control paths run before Wi-Fi initialization. */
+    if (network == ESP_OK) network = wifi_start();
+    if (network == ESP_OK)
+        startup_ok = xTaskCreate(wifi_profile_task, "wifi_profile", 3072, NULL, 4, NULL) == pdPASS && startup_ok;
+    else
+        ESP_LOGE(TAG, "Wi-Fi unavailable: %s; local tasks continue", esp_err_to_name(network));
+    startup_ok = xTaskCreate(robot_send_task, "robot_udp", 3072, NULL, 4, NULL) == pdPASS && startup_ok;
+    startup_ok = xTaskCreate(robot_receive_task, "robot_udp_rx", 3072, NULL, 4, NULL) == pdPASS && startup_ok;
+    startup_ok = xTaskCreate(downlink_command_task, "robot_downlink", 3072, NULL, 4, NULL) == pdPASS && startup_ok;
+    RobotOta_Start(storage == ESP_OK, startup_ok && network == ESP_OK, expected_tasks);
 #if CONFIG_ROBOT_TEST_MODE
     xTaskCreate(robot_test_task, "robot_test", 3072, NULL, 4, NULL);
     ESP_LOGI(TAG, "Simulated match-data test mode enabled");

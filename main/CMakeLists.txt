@@ -1,12 +1,66 @@
-idf_component_register(SRCS "main.c" "xbox_ble.c"
+if(CONFIG_ROBOT_OTA_ENABLE)
+    set(ota_src "ota/robot_ota.c" "ota/ota_lan.c")
+endif()
+
+idf_component_register(SRCS "main.c" "xbox_ble.c" ${ota_src}
     "referee/app_armor_enum.c" "referee/app_armor_threshold.c"
-    "referee/app_referee_can.c" "referee/power_client.c"
+    "referee/app_referee_can.c" "referee/power_client.c" "referee/battery_client.c"
     "referee/referee_match.c" "referee/match_heat.c" "referee/can_transport.c" "referee/comm_selftest.c" INCLUDE_DIRS "." "referee"
-                       REQUIRES esp_wifi esp_event esp_netif nvs_flash lwip esp_driver_uart esp_driver_rmt esp_driver_gpio driver bt)
+                       REQUIRES esp_app_format mbedtls esp_wifi esp_event esp_netif nvs_flash lwip esp_driver_uart esp_driver_rmt esp_driver_gpio driver bt
+                       PRIV_REQUIRES esp_https_ota app_update esp_driver_usb_serial_jtag esp_hw_support)
 
 # 可用独立构建目录生成应急版，不修改正常版产物或sdkconfig。
 if(DEFINED REFEREE_EMERGENCY_MODE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE REFEREE_EMERGENCY_MODE=${REFEREE_EMERGENCY_MODE})
+endif()
+
+if(REFEREE_FSK_OTA_BENCH)
+    if(NOT CONFIG_ROBOT_OTA_ENABLE OR CONFIG_ROBOT_OTA_BENCH_UART)
+        message(FATAL_ERROR "FSK bench requires OTA and the USB console")
+    endif()
+    set(fsk_bench "${CMAKE_CURRENT_LIST_DIR}/../tests/fsk_receiver")
+    target_sources(${COMPONENT_LIB} PRIVATE "${fsk_bench}/ota_capture.c" "${fsk_bench}/main/fsk_decode.c")
+    target_include_directories(${COMPONENT_LIB} PRIVATE "${fsk_bench}" "${fsk_bench}/main")
+    target_link_libraries(${COMPONENT_LIB} PRIVATE idf::esp_driver_pcnt)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE REFEREE_FSK_OTA_BENCH=1)
+endif()
+
+if(CONFIG_ROBOT_OTA_ENABLE)
+    set(ota_variant normal)
+    set(ota_ca "${CMAKE_CURRENT_LIST_DIR}/../secrets/ota/ca.pem")
+    if(NOT EXISTS "${ota_ca}")
+        message(FATAL_ERROR "Missing OTA CA; run host/ota_esp32.py init first")
+    endif()
+    target_add_binary_data(${COMPONENT_LIB} "${ota_ca}" TEXT RENAME_TO robot_ota_ca)
+    set(ota_key "${CMAKE_CURRENT_LIST_DIR}/../secrets/ota/control.key")
+    if(NOT EXISTS "${ota_key}")
+        message(FATAL_ERROR "Missing OTA control key; run host/ota_esp32.py init first")
+    endif()
+    file(SIZE "${ota_key}" ota_key_size)
+    if(NOT ota_key_size EQUAL 32)
+        message(FATAL_ERROR "OTA control key must be 32 bytes")
+    endif()
+    target_add_binary_data(${COMPONENT_LIB} "${ota_key}" BINARY RENAME_TO robot_ota_control)
+    if(REFEREE_EMERGENCY_MODE)
+        set(ota_variant emergency)
+    endif()
+    if(REFEREE_FSK_OTA_BENCH)
+        set(ota_variant fsk-bench)
+    endif()
+    set(ota_console usb)
+    if(CONFIG_ROBOT_OTA_BENCH_UART)
+        set(ota_console bench-uart)
+    endif()
+    if(REFEREE_OTA_TRIAL_FAULT)
+        get_filename_component(ota_build_name "${CMAKE_BINARY_DIR}" NAME)
+        if(NOT ota_build_name MATCHES "^build_ota_.*fault$")
+            message(FATAL_ERROR "Trial watchdog image needs an independent build_ota_*fault directory")
+        endif()
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE REFEREE_OTA_TRIAL_FAULT=1)
+        set(ota_console "${ota_console}-fault")
+    endif()
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE ROBOT_OTA_VARIANT="${ota_variant}/${ota_console}")
+    file(WRITE "${CMAKE_BINARY_DIR}/ota_variant.txt" "${ota_variant} ${ota_console}\n")
 endif()
 
 configure_file("../docs/手柄名单.txt" "${CMAKE_CURRENT_BINARY_DIR}/controller_whitelist.txt" COPYONLY)

@@ -1,7 +1,13 @@
 #include "app_referee_can.h"
+#ifdef ESP_PLATFORM
+#include "ota/vehicle_diag.h"
+#else
+#define VehicleDiag_Active() 0
+#endif
 #include "comm_selftest.h"
 #include "app_armor_enum.h"
 #include "app_armor_threshold.h"
+#include "battery_client.h"
 #include "bsp_can.h"
 #include "power_client.h"
 #include <stddef.h>
@@ -34,6 +40,9 @@
 
 APP_RefereeCanMonitor_t referee_can_monitor;
 static volatile uint32_t referee_elapsed_ms;
+static uint8_t referee_firmware_version[8];
+static uint8_t referee_hashed_serial[8];
+static uint8_t referee_serial_valid;
 static uint32_t referee_next_gun_query_ms;
 static uint32_t referee_armor_query_due[APP_ARMOR_ENUM_NODE_COUNT];
 static uint8_t referee_armor_query_armed[APP_ARMOR_ENUM_NODE_COUNT];
@@ -62,7 +71,7 @@ static void APP_RefereeCan_ProcessGunLed(uint32_t now)
   referee_gun_led_due = now + 100U;
 }
 static volatile uint8_t referee_maintenance_silent;
-static uint8_t maintenance_pending, maintenance_enter, maintenance_sequence;
+static uint8_t maintenance_pending, maintenance_enter, maintenance_sequence, maintenance_bmc_stop;
 
 
 static uint16_t APP_RefereeCan_ReadLe16(const uint8_t *d) { return (uint16_t)((uint16_t)d[0] | ((uint16_t)d[1] << 8U)); }
@@ -132,6 +141,7 @@ static void APP_RefereeCan_HandleMaintenance(const BSP_CanFrame_t *frame)
       frame->data[0] != APP_REFEREE_CAN_MAINT_MAGIC ||
       (frame->data[2] != APP_REFEREE_CAN_MAINT_ENTER && frame->data[2] != APP_REFEREE_CAN_MAINT_EXIT)) return;
   enter = frame->data[2];
+  if (enter && !referee_maintenance_silent) maintenance_bmc_stop = 1U;
   referee_maintenance_silent = 1U;
   maintenance_pending = 1U;
   maintenance_enter = enter;
@@ -172,7 +182,15 @@ static uint8_t APP_RefereeCan_HandleArmorFrame(const BSP_CanFrame_t *frame, uint
     return 1U;
   }
   node = APP_ArmorEnum_NodeFromBusinessId(frame->standard_id, APP_ARMOR_OFFSET_STATUS_REPLY);
-  if (node >= 1 && frame->dlc == 8U) { m = &referee_can_monitor.armor_nodes[(uint8_t)(node - 1)]; m->state = frame->data[0]; m->reset_cause = frame->data[1]; m->fault_flags = APP_RefereeCan_ReadLe16(&frame->data[2]); m->temperature_fault_flags = APP_RefereeCan_ReadLe16(&frame->data[4]); m->can_health = frame->data[6]; m->online = 1U; m->last_rx_tick = rx_tick; return 1U; }
+  if (node >= 1 && frame->dlc == 8U) {
+    m = &referee_can_monitor.armor_nodes[(uint8_t)(node - 1)];
+    m->state = frame->data[0]; m->reset_cause = frame->data[1];
+    m->fault_flags = APP_RefereeCan_ReadLe16(&frame->data[2]);
+    m->temperature_fault_flags = APP_RefereeCan_ReadLe16(&frame->data[4]);
+    m->can_health = frame->data[6]; m->online = 1U; m->last_rx_tick = rx_tick;
+    if (VehicleDiag_Active()) { m->status_replies++; m->last_status_ms = rx_tick; }
+    return 1U;
+  }
   node = APP_ArmorEnum_NodeFromBusinessId(frame->standard_id, APP_ARMOR_OFFSET_CONTROL_ACK);
   if (node >= 1 && frame->dlc == 8U) { m = &referee_can_monitor.armor_nodes[(uint8_t)(node - 1)]; m->control_ack_command = frame->data[0]; m->control_ack_parameter = frame->data[1]; m->control_ack_received = 1U; m->online = 1U; m->last_rx_tick = rx_tick; return 1U; }
   node = APP_ArmorEnum_NodeFromBusinessId(frame->standard_id, APP_ARMOR_OFFSET_PARAM_ACK);
@@ -222,6 +240,23 @@ static uint8_t APP_RefereeCan_HandleArmorFrame(const BSP_CanFrame_t *frame, uint
   return 0U;
 }
 
+static void APP_RefereeCan_SendIdentity(const uint8_t challenge[8])
+{
+  /* CRC-64/ECMA-182 over nonce, full serial and the exact padded version. */
+  const uint8_t *parts[] = {challenge, referee_hashed_serial, referee_firmware_version};
+  uint64_t crc = 0;
+  for (unsigned part = 0; part < 3; ++part) {
+    for (unsigned i = 0; i < 8; ++i) {
+      crc ^= (uint64_t)parts[part][i] << 56;
+      for (unsigned bit = 0; bit < 8; ++bit)
+        crc = (crc << 1) ^ ((crc >> 63) ? UINT64_C(0x42F0E1EBA9EA3693) : 0);
+    }
+  }
+  uint8_t reply[8];
+  for (unsigned i = 0; i < sizeof(reply); ++i) reply[i] = (uint8_t)(crc >> (56 - 8 * i));
+  (void)BSP_Can_Send(APP_REFEREE_CAN_IDENTITY_REPLY_ID, reply, sizeof(reply));
+}
+
 static void APP_RefereeCan_HandleFrame(const BSP_CanFrame_t *frame, uint32_t rx_tick)
 {
   uint8_t valid = 0U;
@@ -232,10 +267,30 @@ static void APP_RefereeCan_HandleFrame(const BSP_CanFrame_t *frame, uint32_t rx_
     return;
   }
   if (referee_maintenance_silent != 0U) return;
+  if (BatteryClient_OnFrame(frame, rx_tick)) return;
+  if (frame->standard_id == APP_REFEREE_CAN_IDENTITY_QUERY_ID)
+  {
+    if (frame->dlc == 8U && referee_serial_valid) APP_RefereeCan_SendIdentity(frame->data);
+    return;
+  }
+  if (frame->standard_id == APP_REFEREE_CAN_FW_QUERY_ID)
+  {
+    if (frame->dlc == 0U) APP_RefereeCan_SendFirmwareVersion();
+    return;
+  }
+  if (frame->standard_id == APP_REFEREE_CAN_SERIAL_QUERY_ID)
+  {
+    if (frame->dlc == 0U && referee_serial_valid)
+      (void)BSP_Can_Send(APP_REFEREE_CAN_SERIAL_REPLY_ID, referee_hashed_serial,
+                        sizeof(referee_hashed_serial));
+    return;
+  }
+#ifndef ESP_PLATFORM
   if (PowerClient_OnFrame(frame, rx_tick)) {
     if(frame->standard_id==0x331)CommSelftest_Observe(0x331,NULL);
     return;
   }
+#endif
   APP_ArmorEnumRx_t enum_result = APP_ArmorEnum_OnFrame(frame, rx_tick);
   if (enum_result != APP_ARMOR_ENUM_NOT_HANDLED)
   {
@@ -305,7 +360,13 @@ static void APP_RefereeCan_HandleFrame(const BSP_CanFrame_t *frame, uint32_t rx_
     default: break;
   }
   if (valid == 0U) referee_can_monitor.invalid_frame_count++; else {
-    if(frame->standard_id==0x232)CommSelftest_Observe(0x232,NULL);
+    if (frame->standard_id == APP_REFEREE_CAN_STATUS_ID) {
+      if (VehicleDiag_Active()) {
+        referee_can_monitor.gun_status_replies++;
+        referee_can_monitor.gun_last_status_ms = rx_tick;
+      }
+      CommSelftest_Observe(APP_REFEREE_CAN_STATUS_ID, NULL);
+    }
     referee_can_monitor.received_frame_count++; referee_can_monitor.last_rx_tick = rx_tick; referee_can_monitor.gun_online = 1U;
   }
   if (frame->standard_id == APP_REFEREE_CAN_BOOT_ID && frame->dlc == 0U)
@@ -350,14 +411,31 @@ static void APP_RefereeCan_PollArmor(uint32_t now)
   }
 }
 
-void APP_RefereeCan_Init(void)
+void APP_RefereeCan_SendFirmwareVersion(void)
 {
+  (void)BSP_Can_Send(APP_REFEREE_CAN_FW_VERSION_ID, referee_firmware_version,
+                    sizeof(referee_firmware_version));
+}
+
+void APP_RefereeCan_SetHashedSerial(const uint8_t serial[8])
+{
+  memcpy(referee_hashed_serial, serial, sizeof(referee_hashed_serial));
+  referee_serial_valid = 1U;
+}
+
+void APP_RefereeCan_Init(const char *firmware_version)
+{
+  referee_serial_valid = 0U;
+  memset(referee_firmware_version, 0, sizeof(referee_firmware_version));
+  for (unsigned i = 0; i < sizeof(referee_firmware_version) && firmware_version[i] != '\0'; ++i)
+    referee_firmware_version[i] = (uint8_t)firmware_version[i];
   referee_gun_network_profile = 0U;
   referee_gun_led_pending = 1U;
   referee_gun_led_due = 0U;
   referee_can_monitor = (APP_RefereeCanMonitor_t){0}; referee_armor_id_query = (APP_ArmorIdQuery_t){0}; referee_armor_threshold_request = (APP_ArmorThresholdRequest_t){0}; referee_maintenance_silent = 0U; referee_elapsed_ms = 0U; referee_next_gun_query_ms = APP_REFEREE_CAN_GUN_QUERY_FIRST_MS;
   memset(referee_armor_query_armed, 0, sizeof(referee_armor_query_armed));
-  maintenance_pending = maintenance_enter = maintenance_sequence = 0U;
+  maintenance_pending = maintenance_enter = maintenance_sequence = maintenance_bmc_stop = 0U;
+  BatteryClient_Init();
   APP_ArmorThreshold_Init();
   APP_ArmorEnum_Init(0U); PowerClient_Init();
 }
@@ -370,7 +448,11 @@ void APP_RefereeCan_Task(uint32_t now_ms)
   now = referee_elapsed_ms;
   for (unsigned received = 0; received < APP_REFEREE_CAN_RX_BUDGET && BSP_Can_Read(&frame); received++)
     APP_RefereeCan_HandleFrame(&frame, now);
-  if (maintenance_pending && BSP_Can_TxIdle()) {
+  if (maintenance_pending && maintenance_bmc_stop && BSP_Can_TxIdle()) {
+    BatteryClient_Pause();
+    maintenance_bmc_stop = 0U;
+  }
+  if (maintenance_pending && !maintenance_bmc_stop && BSP_Can_TxIdle()) {
     uint8_t reply[8] = {APP_REFEREE_CAN_MAINT_ACK_MAGIC, maintenance_sequence, maintenance_enter};
     if (BSP_Can_Send(APP_REFEREE_CAN_MAINT_ACK_ID, reply, 8U)) {
       maintenance_pending = 0U;
@@ -379,6 +461,7 @@ void APP_RefereeCan_Task(uint32_t now_ms)
         referee_next_gun_query_ms = now + APP_REFEREE_CAN_GUN_QUERY_FIRST_MS;
         APP_ArmorEnum_ForceRestart(now);
         PowerClient_Resume(now);
+        BatteryClient_Resume(now);
       }
     }
   }
@@ -387,6 +470,7 @@ void APP_RefereeCan_Task(uint32_t now_ms)
     return;
   }
   PowerClient_Task(now);
+  BatteryClient_Task(now);
   APP_ArmorEnum_Task(now); APP_RefereeCan_SyncArmorNodes();
   APP_RefereeCan_UpdateOnlineState(now);
   if (referee_armor_id_query.status == APP_ARMOR_ID_QUERY_PENDING &&

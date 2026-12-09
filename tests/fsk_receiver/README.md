@@ -147,6 +147,32 @@ E:/miniconda/envs/py310/python.exe ESP32_INT_DET/tests/fsk_receiver/analyze_cloc
 
 ## 实测记录入口
 
+### 正式电管的无线测频
+
+保持 L431 正式固件，用独立的 ESP32 OTA 测试镜像采集。将 L431 PC0 接到 ESP32
+手柄口 RX（GPIO44），两板共地。该版本停用手柄 UART0 业务并将 GPIO43 也设为输入，
+以 80 MHz RMT RX DMA 连续记录高低电平宽度，再用同一个解码器处理上升沿；PCNT 同时计数。
+接线期间保持测试镜像运行；切回会驱动 UART0 的正式镜像前，先拔掉 PC0 信号线。
+
+日常测试双击工程根目录的 `test_fsk_esp32.cmd`。回车或 `1` 测 30 秒，`2` 测 60 秒，`Q` 退出。
+脚本搜索同一 Wi-Fi 上的测频板，多台同时在线时按序列号选择；广播发现失败时可以输入 ESP32 的 IPv4 地址。
+每轮用一行进度条显示采样进度，结束后显示载波和帧率。现场筛查按各命令帧率与标称值相差不超过 10%，
+序号缺口、CRC 等各项异常计数不超过本轮标称帧数的 0.5%（30 秒约 4 次，60 秒约 9 次）。
+少量异常仍显示在结果中；DMA 缓冲丢弃或 RMT 重启时，若已收到有效帧则提示重测。
+可在同一窗口连续测试，交互测试默认不保存日志。只需首次准备测试镜像时执行以下构建与 OTA 命令；最后一条是需要保存原始采样时的用法：
+
+```powershell
+idf.py -B build_ota_fsk -D SDKCONFIG=build_ota_fsk/sdkconfig -D IDF_TARGET=esp32s3 -D REFEREE_FSK_OTA_BENCH=ON build
+python host/ota_lan.py --ip <IP> install <序列号> build_ota_fsk --switch-variant
+python tests/fsk_receiver/capture_ota.py <序列号> --ip <IP> --seconds 60 --save logs/fsk_ota/60s.json
+```
+
+`pulses` 为 PCNT 计数，`edges` 为已解析的 DMA 上升沿，两者在窗口两端可能相差尚未处理的 DMA 数据块。
+`ring` 为软件环形缓冲丢失的符号数，`restarts` 为 RMT 接收因输入持续静止而重新启动的次数。
+核对每条命令的帧率、序号缺口、CRC、异常周期；频点仍以 ESP32 的标称时基为参考。
+
+### 历史测试
+
 实测结论统一放在 [L431 records](../../../L431PM/records/README.md)：
 
 - [初次解调验证](../../../L431PM/records/2026-11-08_HSE_2FSK/初次解调验证.md)

@@ -4,9 +4,9 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 cflags='-std=c11 -Wall -Wextra -Werror -O2 -fsanitize=undefined -Imain -Imain/referee'
-gcc $cflags host/test_can_master.c main/referee/referee_match.c main/referee/match_heat.c main/referee/power_client.c main/referee/app_referee_can.c main/referee/app_armor_enum.c main/referee/app_armor_threshold.c main/referee/comm_selftest.c -o "$out/master"
+gcc $cflags host/test_can_master.c main/referee/referee_match.c main/referee/match_heat.c main/referee/power_client.c main/referee/battery_client.c main/referee/app_referee_can.c main/referee/app_armor_enum.c main/referee/app_armor_threshold.c main/referee/comm_selftest.c -o "$out/master"
 "$out/master"
-gcc $cflags host/test_can_hotplug.c main/referee/power_client.c main/referee/comm_selftest.c -o "$out/hotplug"
+gcc $cflags host/test_can_hotplug.c main/referee/power_client.c main/referee/battery_client.c main/referee/comm_selftest.c -o "$out/hotplug"
 "$out/hotplug"
 gcc $cflags host/test_can_enum.c main/referee/app_armor_enum.c -o "$out/enum"
 "$out/enum"
@@ -28,6 +28,7 @@ gcc $cflags -Ihost/can_transport_stubs host/test_fault_led.c -o "$out/fault_led"
 "$out/fault_led"
 python3 host/test_network_uplink.py
 python3 host/test_local_can_startup.py
+python3 host/test_ota_trial.py
 python3 host/test_bench_tools.py
 python3 host/test_controller_end.py
 python3 host/test_emergency_downlink.py

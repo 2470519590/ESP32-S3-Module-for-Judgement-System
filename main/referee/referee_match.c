@@ -3,6 +3,7 @@
 #include "app_armor_threshold.h"
 #include "power_client.h"
 #include "power_rules.h"
+#include "power_config.h"
 #include "match_heat.h"
 #include "match_config.h"
 #include <string.h>
@@ -14,7 +15,8 @@ static uint8_t force_off, ended;
 static match_heat_t thermal;
 static uint32_t consumed_penalties;
 static uint32_t last_start;
-static uint8_t paused;
+static uint8_t paused, warming_up;
+static uint32_t startup_at;
 static uint32_t paused_at;
 referee_match_diagnostics_t referee_match_diagnostics;
 static uint32_t last_shot_at, last_shots, status_at;
@@ -110,7 +112,7 @@ void RefereeMatch_Init(const l431_link_callbacks_t *callbacks)
     force_off = ended = 0;
     MatchHeat_Reset(&thermal, 0); consumed_penalties = 0;
     last_start = 0;
-    paused=0;paused_at=0;
+    paused=0;paused_at=0;warming_up=0;
     referee_match_diagnostics = (referee_match_diagnostics_t){0};
     last_shot_at = last_shots = status_at = 0;
     referee_match_event_drops = 0;
@@ -136,6 +138,16 @@ void RefereeMatch_PowerOn(uint32_t now)
 {
     Start(now);
 }
+void RefereeMatch_BeginStartup(uint32_t now)
+{
+    startup_at = now;
+    warming_up = 1;
+    hp = 300;
+    alive = 1;
+    permission();
+    (void)PowerClient_SetParameter(6U, 0U, 0U);
+}
+uint8_t RefereeMatch_IsWarmingUp(void) { return warming_up; }
 uint8_t RefereeMatch_IsAlive(void) { return alive; }
 uint8_t RefereeMatch_IsPaused(void){return paused;}
 void RefereeMatch_SetPaused(uint8_t value,uint32_t now)
@@ -157,7 +169,7 @@ void RefereeMatch_SetPaused(uint8_t value,uint32_t now)
 uint8_t RefereeMatch_Command(uint8_t command, uint16_t value, uint8_t node,
                              uint8_t profile, uint32_t threshold, uint32_t now)
 {
-    if(paused && command!=0xC8)return REFEREE_COMMAND_IGNORED;
+    if((paused || warming_up) && command!=0xC8)return REFEREE_COMMAND_IGNORED;
     switch (command) {
     case 0xC1:
         if (REFEREE_EMERGENCY_MODE && (uint32_t)(now-last_start)<REFEREE_START_INTERVAL_MS)
@@ -193,7 +205,13 @@ uint8_t RefereeMatch_Command(uint8_t command, uint16_t value, uint8_t node,
 }
 void RefereeMatch_Task(uint32_t now)
 {
-    if(paused)return;
+    if (warming_up) {
+        if ((uint32_t)(now - startup_at) < 10000U || paused) goto status_only;
+        warming_up = 0;
+        Start(now); /* Snapshot the warm-up counters; never replay them. */
+        (void)PowerClient_SetParameter(6U, 0U, REFEREE_CHASSIS_POWER_CONTROL);
+    }
+    if (paused) return;
     if (referee_can_monitor.shot_count != last_shots) {
         uint32_t shots = referee_can_monitor.shot_count - last_shots;
         last_shots = referee_can_monitor.shot_count;
@@ -241,13 +259,14 @@ void RefereeMatch_Task(uint32_t now)
     }
     if (tail != head && (!events[tail].sent || (int32_t)(now - events[tail].due) >= 0)) {
         match_event_t e = events[tail];
-        /* Schedule before callback: a persisted reliable event ACKs synchronously. */
+        /* 未确认的事件按原有周期重发，直到上报任务确认已保存。 */
         events[tail].due = now + 100U;
         events[tail].sent = 1;
         if (cb.on_event) cb.on_event(e.type, e.seq, cb.context);
         if (e.type != L431_EVENT_DEATH && e.type != L431_EVENT_REVIVE &&
             e.type != L431_EVENT_REVIVE_REQUEST) tail = (tail + 1) % 8;
     }
+status_only:
     if ((uint32_t)(now - status_at) < 100U) return;
     status_at = now;
     uint8_t mask = referee_can_monitor.gun_online ? 1 : 0;
