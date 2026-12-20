@@ -2,7 +2,7 @@ menu "Robot Wi-Fi"
 
 config ROBOT_WIFI_SSID
     string "Wi-Fi profile 1 SSID"
-    default "RM_GAME1"
+    default "GAME_1"
 
 config ROBOT_WIFI_PASSWORD
     string "Wi-Fi profiles 1 and 2 password"

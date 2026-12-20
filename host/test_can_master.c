@@ -136,7 +136,11 @@ int main(void) {
     assert(!RefereeMatch_Command(0xC3,0,0,0,0,1300));
     run_match(1300); assert(!status.alive);
     assert(RefereeMatch_Command(0xC3,300,0,0,0,1400)==1);
-    run_match(6300); assert(!event_counts[L431_EVENT_REVIVE_REQUEST]);
+    RefereeMatch_ForcePower(0);
+    run_match(6299); assert(!status.alive && power_client.outputs_value==0);
+    run_match(6300); run_match(6400);
+    assert(status.alive && status.hp==300 && status.heat==0 && power_client.outputs_value==3);
+    assert(event_counts[L431_EVENT_REVIVE]==1 && !event_counts[L431_EVENT_REVIVE_REQUEST]);
     assert(RefereeMatch_Command(0xC7,0,0,0,0,6400)==1);
     assert(RefereeMatch_Command(0xC4,0,0,0,0,6400)==1);
     assert(!RefereeMatch_Command(0xC1,0,0,0,0,6500));
@@ -160,11 +164,23 @@ int main(void) {
     run_match(7700); assert(status.hp==290 && status.heat==290);
     run_match(7700); assert(status.hp==290); /* 同一任务时刻不能重复扣血 */
     run_match(8700); assert(status.hp==280);
-    assert(!RefereeMatch_Command(0xC1,0,0,0,0,6899));
-    assert(!RefereeMatch_Command(0xC2,0,0,0,0,6900));
-    assert(power_client.outputs_value==1); /* stop shooting keeps chassis available */
-    assert(!RefereeMatch_Command(0xC1,0,0,0,0,6901));
+    uint16_t heat_before_end = status.heat;
+    assert(!RefereeMatch_Command(0xC2,0,0,0,0,8700));
     assert(power_client.outputs_value==3);
+    run_match(8800);
+    assert(status.alive && status.hp==280 && status.heat==heat_before_end-1);
+    referee_can_monitor.armor_nodes[0].hit_event_count++;
+    run_match(8900); assert(status.hp==260);
+    assert(!RefereeMatch_Command(0xC3,0,0,0,0,9000));
+    run_match(9000); assert(!status.alive && power_client.outputs_value==1);
+    assert(!RefereeMatch_Command(0xC2,0,0,0,0,11000));
+    run_match(13999); assert(!status.alive && status.hp==0);
+    run_match(14000); assert(RefereeMatch_IsAlive() && power_client.outputs_value==3);
+    run_match(14100); assert(status.alive && status.hp==300 && status.heat==0);
+    referee_can_monitor.armor_nodes[0].hit_event_count++;
+    run_match(14200); assert(status.hp==280);
+    assert(!RefereeMatch_Command(0xC1,0,0,0,0,14300));
+    run_match(14300); assert(status.hp==300 && status.alive);
     /* Silent ACK must wait for prior TX, and no business TX while silent. */
     APP_RefereeCan_SetHashedSerial(serial);
     push((BSP_CanFrame_t){.standard_id=0x110,.dlc=8,.data={0xA5,7,1}});
@@ -248,8 +264,7 @@ int main(void) {
     assert(!RefereeMatch_Command(0xC1,0,0,0,0,0x80000001U));
     run_match(0x80000001U);
     assert(event_counts[L431_EVENT_SHOOT_ENABLED]==1);
-    /* An unpersisted request must disappear on END/START, not reappear as an
-     * obsolete approval request when the server returns. */
+    /* Neither END nor START may produce an obsolete approval request. */
     for(unsigned end=0;end<2;end++) {
         RefereeMatch_Init(&(l431_link_callbacks_t){.on_status=publish,.on_event=event});
         memset(event_counts,0,sizeof(event_counts)); accept_reliable=1;
@@ -289,9 +304,16 @@ int main(void) {
     run_match(9999);
     assert(RefereeMatch_IsWarmingUp() && status.hp==300 && status.heat==0 && !status.shoot_enabled);
     run_match(10000); run_match(10100);
+    assert(!PowerClient_Online(10100)); /* Cold start without a power module reply. */
     assert(!RefereeMatch_IsWarmingUp() && status.hp==300 && status.heat==0 && status.shoot_enabled);
     referee_can_monitor.armor_nodes[0].hit_event_count++;
     referee_can_monitor.shot_count++;
     run_match(10200); assert(status.hp==280 && status.heat>0);
-    puts("CAN master: match/hit/overheat/no revival, pause preserves HP/heat without replay, output ACK, poll cadence: PASS");
+    BSP_CanFrame_t power_ping = {.standard_id=0x301, .dlc=8, .data={1,5,3}};
+    assert(PowerClient_OnFrame(&power_ping, 10300) && PowerClient_Online(10300));
+    assert(!PowerClient_Online(12300)); /* Link loss does not reset or pause the match. */
+    referee_can_monitor.armor_nodes[0].hit_event_count++;
+    referee_can_monitor.shot_count++;
+    run_match(12300); assert(status.hp==260 && status.heat>0 && status.shoot_enabled);
+    puts("CAN master: match/hit/overheat/auto revive, pause preserves HP/heat without replay, output ACK, poll cadence: PASS");
 }

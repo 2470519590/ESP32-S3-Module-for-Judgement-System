@@ -14,6 +14,10 @@ static uint8_t Send(uint16_t id, const uint8_t *data, uint8_t len)
 {
     if (!power_uart_ready) return 0;
     uint8_t frame[POWER_UART_FRAME_SIZE];
+    /* UART1 has one writer. Never wait for its TX ring in the CAN/match task. */
+    size_t free_bytes;
+    if (uart_get_tx_buffer_free_size(UART_NUM_1, &free_bytes) != ESP_OK || free_bytes < sizeof(frame))
+        return 0;
     PowerUart_Encode(frame, id, data, len);
     return uart_write_bytes(UART_NUM_1, frame, sizeof(frame)) == sizeof(frame);
 }
@@ -27,6 +31,10 @@ static uint32_t next_poll, state_due;
 static uint8_t poll_slot, robot_state, state_sequence, pending_state, state_pending;
 static uint8_t parameter_request[8];
 static uint32_t parameter_due;
+static uint8_t parameter_attempts, config_cursor;
+static uint16_t voltage_mv, last_voltage_mv;
+static uint32_t voltage_due;
+void PowerClient_SetBusVoltage(uint16_t millivolts) { voltage_mv = millivolts; }
 static uint32_t outputs_due, last_uptime;
 static uint8_t uptime_seen;
 static uint8_t boot_sync_supported, outputs_wire_mask, outputs_wire_value;
@@ -79,7 +87,9 @@ void PowerClient_Init(void)
     memset(&power_client, 0, sizeof(power_client));
     next_poll = state_due = 0;
     poll_slot = robot_state = state_sequence = pending_state = state_pending = 0;
-    parameter_due = 0;
+    parameter_due = voltage_due = 0;
+    config_cursor = parameter_attempts = 0;
+    voltage_mv = last_voltage_mv = 0;
     memset(parameter_request, 0, sizeof(parameter_request));
     outputs_due = last_uptime = 0;
     uptime_seen = 0; active_config=-1;
@@ -125,6 +135,7 @@ static uint8_t StartParameter(uint8_t parameter, uint8_t channel, uint32_t value
     power_client.parameter_pending = 1;
     power_client.parameter_result = 0xFF;
     parameter_due = 0;
+    parameter_attempts = 0;
     return 1;
 }
 uint8_t PowerClient_SetParameter(uint8_t parameter, uint8_t channel, uint32_t value)
@@ -295,9 +306,19 @@ void PowerClient_Task(uint32_t now)
         }
         outputs_due = now + 100U;
     }
+    if (power_client.parameter_pending && parameter_attempts >= 3U &&
+        (int32_t)(now - parameter_due) >= 0) {
+        if (active_config >= 0) {
+            desired[active_config].dirty = 1;
+            config_cursor = (uint8_t)((active_config + 2) % 6);
+        }
+        active_config = -1;
+        power_client.parameter_pending = 0;
+        power_client.parameter_result = 0xFFU;
+    }
     if (!power_client.parameter_pending) {
-        for (unsigned slot=0; slot<6; ++slot) {
-            unsigned i = slot == 0 ? 5U : slot - 1U; /* 全局模式08优先 */
+        for (unsigned offset=0; offset<6; ++offset) {
+            unsigned i = (config_cursor + offset + 5U) % 6U; /* 初次仍先同步 08 */
             if (!desired[i].dirty) continue;
             if (StartParameter(desired[i].id,desired[i].channel,desired[i].value)) {
                 active_config=(int8_t)i; desired[i].dirty=0;
@@ -335,5 +356,14 @@ void PowerClient_Task(uint32_t now)
     if (power_client.parameter_pending && (int32_t)(now - parameter_due) >= 0) {
         if (!Send(0x322, parameter_request, 8)) power_client.tx_failed++;
         parameter_due = now + 100U;
+        ++parameter_attempts;
+    }
+    if ((voltage_mv || last_voltage_mv) &&
+        (voltage_mv != last_voltage_mv || (int32_t)(now - voltage_due) >= 0)) {
+        uint8_t d[8] = {9U, 0U, (uint8_t)voltage_mv, (uint8_t)(voltage_mv >> 8U)};
+        if (Send(0x322, d, sizeof(d))) {
+            last_voltage_mv = voltage_mv;
+            voltage_due = now + 200U;
+        } else ++power_client.tx_failed;
     }
 }

@@ -86,6 +86,7 @@ static const char *server_ip_current(void)
 #define WIFI_STOPPED_BIT BIT2
 #define WIFI_DISCONNECTED_BIT BIT3
 #define WIFI_GOT_IP_BIT BIT4
+#define WIFI_LOST_IP_BIT BIT5
 #define STATUS_PERIOD_MS 100U
 #define EVENT_QUEUE_LENGTH 16U
 #define DOWNLINK_BUFFER_SIZE 64U
@@ -266,10 +267,8 @@ static TickType_t s_threshold_tick[4];
 static bool s_threshold_seen[4];
 static volatile bool s_referee_ready;
 static volatile bool s_power_online;
-/* Death and explicit GAME_END zero control. Preparation and CAN link loss do
- * not gate input or network registration. Keep death across node disconnects. */
+/* Keep the death block across node disconnects. */
 static volatile bool s_controller_death_blocked;
-static volatile bool s_controller_match_ended;
 static uint32_t s_overheat_damage;
 static uint8_t s_outputs_pending, s_outputs_result, s_outputs_actual;
 static uint8_t s_power_config_pending, s_power_config_failed, s_power_emergency_actual;
@@ -731,8 +730,6 @@ static uint8_t execute_referee_command(uint8_t command, uint32_t transaction_id,
     xSemaphoreTake(s_referee_mutex, portMAX_DELAY);
     uint8_t result = RefereeMatch_Command(command, hp, node, profile, threshold,
         (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS));
-    if (result == 0U && command == 0xC1U) s_controller_match_ended = false;
-    if (result == 0U && command == 0xC2U) s_controller_match_ended = true;
     if (result == 0U && command == 0xC1U) {
         s_local_match_active = true;
         s_controller_death_blocked = false;
@@ -741,9 +738,8 @@ static uint8_t execute_referee_command(uint8_t command, uint32_t transaction_id,
         s_state.heat = 0;
         s_overheat_damage = 0;
         xSemaphoreGive(s_status_mutex);
-    }
-    if (result == 0U && (command == 0xC1U || command == 0xC2U))
         atomic_store(&s_clear_revive_pending, true);
+    }
     xSemaphoreGive(s_referee_mutex);
     return result;
 }
@@ -832,9 +828,6 @@ static void downlink_command_task(void *arg)
                     memset(&s_reliable_events[i], 0, sizeof(s_reliable_events[i]));
             (void)persist_reliable_events();
             xSemaphoreGive(s_reliable_mutex);
-        }
-        if (result == 0U && work.frame_type == ROBOT_FRAME_GAME_END) {
-            s_local_match_active = false;
         }
         if (result == REFEREE_COMMAND_IGNORED)
             ESP_LOGW(TAG, "Emergency: command 0x%02X ignored by mode/START interval", work.frame_type);
@@ -1411,7 +1404,8 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
         s_wifi_stable = false;
         xEventGroupClearBits(s_events, WIFI_CONNECTED_BIT | WIFI_GOT_IP_BIT);
-        ESP_LOGW(TAG, "Wi-Fi lost IP; waiting for DHCP recovery");
+        xEventGroupSetBits(s_events, WIFI_LOST_IP_BIT);
+        ESP_LOGW(TAG, "Wi-Fi lost IP; restarting association from worker");
     }
 }
 
@@ -1477,7 +1471,7 @@ static bool wifi_switch_station(const char *ssid, const char *password)
     }
     /* STOP is the barrier for the old association's queued events. */
     xEventGroupClearBits(s_events, WIFI_STARTED_BIT | WIFI_DISCONNECTED_BIT |
-                                  WIFI_GOT_IP_BIT | WIFI_CONNECTED_BIT);
+                                  WIFI_GOT_IP_BIT | WIFI_CONNECTED_BIT | WIFI_LOST_IP_BIT);
     error = wifi_set_station_config(ssid, password);
     if (error != ESP_OK) {
         ESP_LOGE(TAG, "Wi-Fi profile config rejected: %s", esp_err_to_name(error));
@@ -1540,7 +1534,7 @@ static void wifi_profile_task(void *arg)
         }
         TickType_t now = xTaskGetTickCount();
         const bool driver_started = (xEventGroupGetBits(s_events) & WIFI_STARTED_BIT) != 0;
-        EventBits_t events = xEventGroupWaitBits(s_events, WIFI_DISCONNECTED_BIT,
+        EventBits_t events = xEventGroupWaitBits(s_events, WIFI_DISCONNECTED_BIT | WIFI_LOST_IP_BIT,
                                                 pdTRUE, pdFALSE, 0);
         if (started != driver_started) {
             started = driver_started;
@@ -1548,6 +1542,14 @@ static void wifi_profile_task(void *arg)
             s_wifi_retry_due = now;
         }
         if (events & WIFI_DISCONNECTED_BIT) {
+            connecting = false;
+            s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
+        }
+        if ((events & WIFI_LOST_IP_BIT) && started &&
+            !wifi_target_connected(ssids[s_wifi_profile])) {
+            esp_err_t error = esp_wifi_disconnect();
+            if (error != ESP_OK && error != ESP_ERR_WIFI_NOT_CONNECT)
+                ESP_LOGW(TAG, "Wi-Fi disconnect for IP recovery: %s", esp_err_to_name(error));
             connecting = false;
             s_wifi_retry_due = now + pdMS_TO_TICKS(1000U);
         }
@@ -1749,7 +1751,7 @@ static void controller_uart_task(void *arg)
         wifi_gesture(report[12], report_fresh, controller_selection_safe(report));
         /* 赛事规则R26：END后零控制量，仍保持100Hz有效帧；START解除。
          * 上电准备和从设备离线不因此阻断手柄或联网。 */
-        const bool control_allowed = report_fresh && !s_controller_death_blocked && !s_controller_match_ended && !s_comm_test_active;
+        const bool control_allowed = report_fresh && !s_controller_death_blocked && !s_comm_test_active;
         s_motion = controller_motion_update(&motion,
             (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS), report_fresh,
             connected, control_allowed, xbox_axis_to_i8(read_u16le(&report[0])),
@@ -1867,7 +1869,7 @@ int VehicleDiag_Format(char *json, size_t capacity)
     const uint32_t server_time = atomic_load_explicit(&s_diag_server_last, memory_order_relaxed);
     const uint32_t uptime = (uint32_t)(esp_timer_get_time() / 1000);
     const unsigned control = (s_controller_death_blocked ? 1U : 0U) |
-        (s_controller_match_ended ? 2U : 0U) | (s_comm_test_active ? 4U : 0U);
+        (s_comm_test_active ? 4U : 0U);
 
     int len = snprintf(json, capacity,
         "{\"v\":1,\"id\":%u,\"up\":%" PRIu32 ",\"wifi\":[%u,%d],"
@@ -2003,9 +2005,8 @@ void app_main(void)
     RefereeMatch_BeginStartup(0U);
     s_local_match_active = true;
     robot_network_set_status(ROBOT_HP_MAX, true, true);
-    ESP_LOGW(TAG, "Match starts after 10 s boot warm-up; emergency=%u; START interval=%u ms",
-             (unsigned)REFEREE_EMERGENCY_MODE,
-             REFEREE_EMERGENCY_MODE ? (unsigned)REFEREE_START_INTERVAL_MS : 0U);
+    ESP_LOGI(TAG, "Match boot wait=%u ms; auto revive=%u ms",
+             (unsigned)REFEREE_BOOT_WAIT_MS, (unsigned)REFEREE_AUTO_REVIVE_MS);
 #if !CONFIG_ROBOT_TEST_MODE
     expected_tasks |= 1U << OTA_TASK_CAN;
     CommSelftest_Init();

@@ -235,20 +235,34 @@ class Screen:
                 try:
                     data, rtt = await asyncio.to_thread(session.request, action)
                 except TimeoutError:
-                    if action == 'START':
-                        raise ValueError('目标未响应诊断：固件可能未升级，或 Wi-Fi 已断开') from None
                     if stop.is_set():
                         break
-                    if loop.time() - last_reply >= 5:
-                        raise ValueError('连续 5 秒未收到实时数据，按 1 重新开始') from None
-                    self.message = '本次无回复，正在重读 · 下方是上次数据'
+                    since = loop.time() - last_reply
+                    if since >= 5:
+                        action = 'START'
+                        self.monitoring = False
+                        self.check_from = None
+                    self.message = ('未收到诊断回复，正在重新连接' if action == 'START'
+                                    else '本次无回复，正在重读')
+                    if self.data is not None:
+                        self.message += f' · 下方为 {since:.1f} 秒前的快照'
                     self.app.invalidate()
+                    try:
+                        await asyncio.wait_for(stop.wait(), max(0, REFRESH - (loop.time() - started)))
+                    except asyncio.TimeoutError:
+                        pass
                     continue
                 if stop.is_set():
                     break
+                if data == 'IDLE':
+                    action = 'START'
+                    self.monitoring = False
+                    self.check_from = None
+                    self.message = '设备诊断会话已过期，正在重新申请'
+                    self.app.invalidate()
+                    continue
                 if not isinstance(data, dict):
                     raise ValueError({'BUSY': '此车正在被其他诊断窗口查看',
-                                      'IDLE': '诊断会话已结束，按 1 重新开始',
                                       'MAINTENANCE': '设备在 OTA 维护模式；松开自检按钮重新上电后可诊断'}.get(data, data))
                 self.previous = self.data if action == 'READ' else None
                 last_reply = loop.time()

@@ -142,5 +142,15 @@ int main(void)
         stale=output_request;stale.standard_id=0x33B;stale.data[4]=0;
         assert(PowerClient_OnFrame(&stale,4) && !power_client.outputs_pending); /* one retry only */
     }
+    /* A missing mode ACK must not starve later parameters. */
+    PowerClient_Init();
+    PowerClient_Task(0); assert(request.data[0]==8);
+    PowerClient_Task(100); PowerClient_Task(200);
+    PowerClient_Task(300); assert(request.data[0]==2 && request.data[1]==0);
+    assert(power_client.config_pending_mask & 0x20U);
+    PowerClient_SetBusVoltage(12300);
+    PowerClient_Task(310); assert(request.data[0]==9 && value()==12300);
+    PowerClient_SetBusVoltage(0);
+    PowerClient_Task(320); assert(request.data[0]==9 && value()==0);
     puts("power config: ESP-owned desired settings, first discovery/reboot resync, no buffer refill/fault clear PASS");
 }

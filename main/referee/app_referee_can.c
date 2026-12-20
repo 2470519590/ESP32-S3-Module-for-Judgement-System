@@ -444,6 +444,13 @@ void APP_RefereeCan_Task(uint32_t now_ms)
 {
   BSP_CanFrame_t frame; uint32_t now;
   referee_elapsed_ms = now_ms;
+#ifdef ESP_PLATFORM
+  /* USART2 power peer is independent of CAN maintenance and recovery. */
+  /* Bit 5 marks measured BAT, rather than an estimated cell sum. */
+  PowerClient_SetBusVoltage(BatteryClient_IsOnline(now_ms) &&
+      (battery_client.quality & 0x21U) == 0x21U ? battery_client.voltage_mv : 0U);
+  PowerClient_Task(now_ms);
+#endif
   BSP_Can_Task(now_ms);
   now = referee_elapsed_ms;
   for (unsigned received = 0; received < APP_REFEREE_CAN_RX_BUDGET && BSP_Can_Read(&frame); received++)
@@ -460,7 +467,9 @@ void APP_RefereeCan_Task(uint32_t now_ms)
         referee_maintenance_silent = 0U;
         referee_next_gun_query_ms = now + APP_REFEREE_CAN_GUN_QUERY_FIRST_MS;
         APP_ArmorEnum_ForceRestart(now);
+#ifndef ESP_PLATFORM
         PowerClient_Resume(now);
+#endif
         BatteryClient_Resume(now);
       }
     }
@@ -469,7 +478,9 @@ void APP_RefereeCan_Task(uint32_t now_ms)
     APP_RefereeCan_UpdateOnlineState(now);
     return;
   }
+#ifndef ESP_PLATFORM
   PowerClient_Task(now);
+#endif
   BatteryClient_Task(now);
   APP_ArmorEnum_Task(now); APP_RefereeCan_SyncArmorNodes();
   APP_RefereeCan_UpdateOnlineState(now);

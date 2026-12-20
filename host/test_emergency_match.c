@@ -32,18 +32,12 @@ int main(void)
     RefereeMatch_ForcePower(0);run(5500);assert(status.hp==300 && power_client.outputs_value==3);
     referee_can_monitor.armor_nodes[0].uid[0]=1;
     referee_can_monitor.armor_nodes[0].hit_event_count=1;run(5600);assert(status.hp==280);
-    assert(RefereeMatch_Command(0xC1,0,0,0,0,9999)==3);run(9999);assert(status.hp==280);
-    assert(!RefereeMatch_Command(0xC1,0,0,0,0,10000));run(10100);
-    assert(status.hp==300 && status.heat==0); /* ignored requests did not move timer */
-    referee_can_monitor.armor_nodes[0].hit_event_count+=15;run(10200);
-    assert(!status.hp && !status.alive && !status.shoot_enabled && power_client.outputs_value==0);
-    assert(RefereeMatch_Command(0xC1,0,0,0,0,19999)==3);run(19999);
-    assert(!status.alive && power_client.outputs_value==0);
-    assert(!RefereeMatch_Command(0xC1,0,0,0,0,20000));run(20100);
+    assert(!RefereeMatch_Command(0xC1,0,0,0,0,5700));run(5800);
+    assert(status.hp==300 && status.heat==0);
+    referee_can_monitor.armor_nodes[0].hit_event_count+=15;run(5900);
+    assert(!status.hp && !status.alive && power_client.outputs_value==0);
+    run(10899);assert(!status.alive);
+    run(10900);run(11000);
     assert(status.hp==300 && status.alive && power_client.outputs_value==3);
-    RefereeMatch_Init(&(l431_link_callbacks_t){.on_status=publish,.on_event=event});
-    RefereeMatch_PowerOn(0xFFFFF000U);
-    assert(RefereeMatch_Command(0xC1,0,0,0,0,5903U)==3);
-    assert(!RefereeMatch_Command(0xC1,0,0,0,0,5904U));
-    puts("emergency match: power-on start, thermal telemetry/no penalty, END/HP/power ignored, 0HP off, 10s START/wrap PASS");
+    puts("Legacy emergency regression: START and local auto revive PASS");
 }

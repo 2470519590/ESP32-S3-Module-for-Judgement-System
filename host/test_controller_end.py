@@ -33,7 +33,7 @@ typedef unsigned TickType_t;
 #define portMAX_DELAY 0
 #define pdMS_TO_TICKS(n) (n)
 #define UART_NUM_0 0
-static bool s_controller_death_blocked, s_controller_match_ended, s_local_match_active,s_comm_test_active;
+static bool s_controller_death_blocked, s_local_match_active,s_comm_test_active;
 static int s_referee_mutex, s_status_mutex;
 static struct {unsigned heat;} s_state;
 static unsigned s_overheat_damage;
@@ -74,8 +74,9 @@ static void cycle(bool allowed)
 int main(void)
 {
  cycle(true); /* no CAN peer / no match at startup does not gate input */
- assert(!execute_referee_command(0xC2,1,0,0,0,0));cycle(false);
- command_result=1;assert(execute_referee_command(0xC1,2,0,0,0,0));cycle(false);
+ assert(!execute_referee_command(0xC2,1,0,0,0,0));cycle(true);
+ assert(!atomic_load(&s_clear_revive_pending));
+ command_result=1;assert(execute_referee_command(0xC1,2,0,0,0,0));cycle(true);
  command_result=0;assert(!execute_referee_command(0xC1,3,0,0,0,0));cycle(true);
  s_controller_death_blocked=true;cycle(false);
  assert(frame_count==5);
@@ -85,7 +86,7 @@ int main(void)
  assert(execute_referee_command(0xC1,5,0,0,0,0)==3);cycle(false);
  s_controller_death_blocked=false;s_comm_test_active=true;cycle(false);
  s_comm_test_active=false;cycle(true);
- puts("controller: END zero axes/triggers/buttons, START resumes, valid 100Hz framing PASS");
+ puts("controller: END preserves control, death blocks control, START resets, valid 100Hz framing PASS");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="controller_end_") as directory:

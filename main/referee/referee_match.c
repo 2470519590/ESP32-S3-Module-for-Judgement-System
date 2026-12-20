@@ -11,10 +11,10 @@
 static l431_link_callbacks_t cb;
 static uint16_t hp;
 static uint8_t started, alive, shoot, combat, sequence;
-static uint8_t force_off, ended;
+static uint8_t force_off;
 static match_heat_t thermal;
 static uint32_t consumed_penalties;
-static uint32_t last_start;
+static uint32_t death_at;
 static uint8_t paused, warming_up;
 static uint32_t startup_at;
 static uint32_t paused_at;
@@ -34,7 +34,7 @@ static void outputs(void)
     }
     /* 死亡/禁射关非底盘；功率瘫痪由L431独立关闭底盘。强制关电两路关闭。 */
     uint8_t value = force_off == 1U ? 0U : force_off == 2U ? 3U :
-                    ended || (started && !alive) ? 1U : 3U;
+                    (started && !alive) ? 1U : 3U;
     PowerClient_RequestOutputs(3U, value);
 }
 void RefereeMatch_ForcePower(uint8_t enabled)
@@ -99,7 +99,7 @@ static void dead(uint32_t now)
     if (!alive) return;
     if (force_off == 2U) force_off = 0U;
     stop_combat();
-    (void)now; hp = 0; alive = 0;
+    death_at = now; hp = 0; alive = 0;
     (void)emit(L431_EVENT_DEATH);
     permission();
 }
@@ -109,9 +109,9 @@ void RefereeMatch_Init(const l431_link_callbacks_t *callbacks)
     hp = 0;
     started = alive = shoot = combat = sequence = 0;
     head = tail = 0;
-    force_off = ended = 0;
+    force_off = 0;
     MatchHeat_Reset(&thermal, 0); consumed_penalties = 0;
-    last_start = 0;
+    death_at = 0;
     paused=0;paused_at=0;warming_up=0;
     referee_match_diagnostics = (referee_match_diagnostics_t){0};
     last_shot_at = last_shots = status_at = 0;
@@ -121,8 +121,8 @@ void RefereeMatch_Init(const l431_link_callbacks_t *callbacks)
 static void Start(uint32_t now)
 {
     cancel_revive_request();
-    ended = 0; started = alive = 1; hp = 300;
-    if (force_off == 2U) force_off = 0U;
+    started = alive = 1; hp = 300;
+    force_off = 0U;
     MatchHeat_Reset(&thermal, now); consumed_penalties = 0;
     referee_match_diagnostics.overheat_damage = 0;
     combat = 0; last_shots = referee_can_monitor.shot_count;
@@ -131,7 +131,6 @@ static void Start(uint32_t now)
         memcpy(uids[i], referee_can_monitor.armor_nodes[i].uid, 12);
         hits[i] = referee_can_monitor.armor_nodes[i].hit_event_count;
     }
-    last_start = now;
     permission();
 }
 void RefereeMatch_PowerOn(uint32_t now)
@@ -157,7 +156,7 @@ void RefereeMatch_SetPaused(uint8_t value,uint32_t now)
     uint32_t delta=now-paused_at;
     thermal.cool_at+=delta;
     if(thermal.overheat)thermal.overheat_since+=delta;
-    last_shot_at+=delta;last_start+=delta;
+    last_shot_at+=delta;
     for(unsigned i=tail;i!=head;i=(i+1U)%8U)if(events[i].sent)events[i].due+=delta;
     last_shots=referee_can_monitor.shot_count;
     for(unsigned i=0;i<4;i++){
@@ -169,18 +168,13 @@ void RefereeMatch_SetPaused(uint8_t value,uint32_t now)
 uint8_t RefereeMatch_Command(uint8_t command, uint16_t value, uint8_t node,
                              uint8_t profile, uint32_t threshold, uint32_t now)
 {
+    /* GAME_END only acknowledges the server; local play continues. */
+    if (command == 0xC2) return REFEREE_EMERGENCY_MODE ? REFEREE_COMMAND_IGNORED : 0;
     if((paused || warming_up) && command!=0xC8)return REFEREE_COMMAND_IGNORED;
     switch (command) {
     case 0xC1:
-        if (REFEREE_EMERGENCY_MODE && (uint32_t)(now-last_start)<REFEREE_START_INTERVAL_MS)
-            return REFEREE_COMMAND_IGNORED;
         Start(now);
         return 0;
-    case 0xC2:
-        if (REFEREE_EMERGENCY_MODE) return REFEREE_COMMAND_IGNORED;
-        cancel_revive_request(); stop_combat(); started = 0; ended = 1;
-        if (force_off == 2U) force_off = 0U;
-        break;
     case 0xC3:
         if (REFEREE_EMERGENCY_MODE) return REFEREE_COMMAND_IGNORED;
         if (value > 300 || (!alive && value != 0)) return 1;
@@ -190,7 +184,7 @@ uint8_t RefereeMatch_Command(uint8_t command, uint16_t value, uint8_t node,
         /* 第8章不采用黄牌扣血及三次自动判负。 */
         return 1;
     case 0xC7:
-        /* 赛事规则5.4：无局内复活，保留旧命令码并明确拒绝。 */
+        /* 复活由本地计时触发，旧审批命令不执行。 */
         return 1;
     case 0xC8:
         if (value > 2) return 1;
@@ -206,12 +200,17 @@ uint8_t RefereeMatch_Command(uint8_t command, uint16_t value, uint8_t node,
 void RefereeMatch_Task(uint32_t now)
 {
     if (warming_up) {
-        if ((uint32_t)(now - startup_at) < 10000U || paused) goto status_only;
+        if ((uint32_t)(now - startup_at) < REFEREE_BOOT_WAIT_MS || paused) goto status_only;
         warming_up = 0;
         Start(now); /* Snapshot the warm-up counters; never replay them. */
         (void)PowerClient_SetParameter(6U, 0U, REFEREE_CHASSIS_POWER_CONTROL);
     }
     if (paused) return;
+    if (started && !alive && (uint32_t)(now - death_at) >= REFEREE_AUTO_REVIVE_MS) {
+        Start(now);
+        PowerClient_RetryOutputs();
+        (void)emit(L431_EVENT_REVIVE);
+    }
     if (referee_can_monitor.shot_count != last_shots) {
         uint32_t shots = referee_can_monitor.shot_count - last_shots;
         last_shots = referee_can_monitor.shot_count;

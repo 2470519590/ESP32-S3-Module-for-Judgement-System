@@ -24,7 +24,6 @@ fixture = r'''
 #define ESP_LOGW(...) ((void)0)
 #define RELIABLE_EVENT_CAPACITY 1
 #define RobotOta_TaskProgress(task) ((void)0)
-static bool s_local_match_active;
 static int s_referee_mutex,s_reliable_mutex,s_downlink_queue;
 static bool referee_locked;
 typedef struct {uint8_t frame_type,referee_command;uint16_t hp;uint8_t node,profile;uint32_t threshold,transaction_id;struct sockaddr_in peer;} downlink_command_t;
@@ -64,9 +63,9 @@ static int xQueueReceive(int q,downlink_command_t *w,unsigned wait)
 '''
 checks = r'''
 
-int main(void){hp=280;s_local_match_active=true;s_referee_mutex=1;
+int main(void){hp=280;s_referee_mutex=1;
  if(!setjmp(finish))downlink_command_task(NULL);
- assert(!force_calls && end_calls==1 && starts==2 && hp==300 && s_local_match_active);
+ assert(!force_calls && end_calls==1 && starts==2 && hp==300);
  assert(ack_count==7 && results[0]==3 && results[1]==3 && results[2]==3);
  assert(results[3]==0 && results[4]==3 && results[5]==0 && results[6]==0);
  puts("downlink worker: ignored power/END, START interval and transaction dedup PASS");}

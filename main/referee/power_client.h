@@ -27,6 +27,7 @@ void PowerClient_Init(void);
 void PowerClient_StartUart(void);
 #endif
 uint8_t PowerClient_OnFrame(const BSP_CanFrame_t *frame, uint32_t now);
+void PowerClient_SetBusVoltage(uint16_t millivolts);
 void PowerClient_Task(uint32_t now);
 void PowerClient_Resume(uint32_t now);
 void PowerClient_SetRobotState(uint8_t state);
